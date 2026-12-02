@@ -1,0 +1,29 @@
+{
+  "name": "sync",
+  "version": "0.1.0",
+  "description": "Educational real-time collaborative plain-text editor using a Timestamped Insertion Tree RGA CRDT from scratch",
+  "type": "module",
+  "main": "core/rga.js",
+  "scripts": {
+    "server": "node server/start.js",
+    "dev": "vite --config frontend/vite.config.js",
+    "build": "vite build --config frontend/vite.config.js",
+    "test": "node --test tests/**/*.test.js"
+  },
+  "keywords": [
+    "crdt",
+    "rga",
+    "collaborative-editing",
+    "replicated-growable-array",
+    "real-time"
+  ],
+  "author": "",
+  "license": "MIT",
+  "dependencies": {
+    "lucide": "^1.85.0",
+    "ws": "^8.23.1"
+  },
+  "devDependencies": {
+    "vite": "^8.4.0"
+  }
+}

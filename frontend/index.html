@@ -1,0 +1,516 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Sync — Collaborative Plain-Text Editor</title>
+    <link rel="stylesheet" href="./styles.css" />
+  </head>
+  <body>
+    <div class="app-shell">
+      <aside id="sidebar" class="sidebar" aria-label="Primary navigation">
+        <div class="sidebar-header">
+          <button
+            id="nav-home-brand"
+            type="button"
+            class="brand-btn"
+            title="Sync — Return to Home"
+            aria-label="Sync — Return to Home"
+          >
+            <span class="brand-mark" aria-hidden="true">
+              <i data-lucide="command" class="icon icon-logo"></i>
+            </span>
+            <span class="brand-name sidebar-label">Sync</span>
+          </button>
+
+          <button
+            id="sidebar-toggle-btn"
+            type="button"
+            class="icon-btn sidebar-toggle"
+            title="Collapse sidebar"
+            aria-label="Collapse sidebar"
+            aria-expanded="true"
+          >
+            <i data-lucide="panel-left-close" class="icon icon-sidebar icon-collapse"></i>
+            <i data-lucide="panel-left-open" class="icon icon-sidebar icon-expand"></i>
+          </button>
+        </div>
+
+        <div class="sidebar-section">
+          <button
+            id="sidebar-new-doc-btn"
+            type="button"
+            class="sidebar-item"
+            title="New document"
+            aria-label="New document"
+          >
+            <i data-lucide="file-plus" class="icon icon-sidebar"></i>
+            <span class="sidebar-label">New document</span>
+          </button>
+
+          <button
+            id="sidebar-search-btn"
+            type="button"
+            class="sidebar-item"
+            title="Search documents"
+            aria-label="Search documents"
+          >
+            <i data-lucide="search" class="icon icon-sidebar"></i>
+            <span class="sidebar-label">Search</span>
+          </button>
+        </div>
+
+        <nav class="sidebar-section" aria-label="Workspace">
+          <div class="sidebar-section-label">WORKSPACE</div>
+
+          <button
+            id="nav-home-btn"
+            type="button"
+            class="sidebar-item active"
+            title="Home"
+            aria-label="Home"
+          >
+            <i data-lucide="home" class="icon icon-sidebar"></i>
+            <span class="sidebar-label">Home</span>
+          </button>
+
+          <button
+            id="nav-documents-btn"
+            type="button"
+            class="sidebar-item"
+            title="Documents"
+            aria-label="Documents"
+          >
+            <i data-lucide="files" class="icon icon-sidebar"></i>
+            <span class="sidebar-label">Documents</span>
+          </button>
+
+          <button
+            id="nav-shared-btn"
+            type="button"
+            class="sidebar-item sidebar-item-disabled"
+            title="Shared — coming in a future phase"
+            aria-label="Shared (not yet available)"
+            aria-disabled="true"
+            disabled
+          >
+            <i data-lucide="users" class="icon icon-sidebar"></i>
+            <span class="sidebar-label">Shared</span>
+          </button>
+        </nav>
+
+        <div class="sidebar-bottom">
+          <button
+            id="nav-settings-btn"
+            type="button"
+            class="sidebar-item sidebar-item-disabled"
+            title="Settings — coming in a future phase"
+            aria-label="Settings (not yet available)"
+            aria-disabled="true"
+            disabled
+          >
+            <i data-lucide="settings" class="icon icon-sidebar"></i>
+            <span class="sidebar-label">Settings</span>
+          </button>
+        </div>
+      </aside>
+
+      <main class="main-content">
+        <!-- Environment 1: Home Workspace -->
+        <section id="home-view" class="home-content" aria-label="Home workspace">
+          <header class="home-header">
+            <div class="home-title-row">
+              <h1 class="home-title">Home</h1>
+              <div class="home-actions">
+                <button id="home-join-room-toggle-btn" type="button" class="btn btn-subtle">
+                  <span>Join room</span>
+                </button>
+                <button id="home-new-doc-btn" type="button" class="btn btn-sage">
+                  <i data-lucide="file-plus" class="icon icon-toolbar"></i>
+                  <span>New document</span>
+                </button>
+              </div>
+            </div>
+            <div class="home-intro">
+              <h2 class="home-section-heading">Welcome to Sync</h2>
+              <p class="home-subtitle">
+                Create, manage, and collaborate on local-first plain-text documents backed by Sync's RGA CRDT.
+              </p>
+            </div>
+          </header>
+
+          <section class="home-recent-section" aria-label="Recent documents">
+            <div id="home-invite-banner" class="collab-banner" role="region" aria-label="Room invitation" hidden>
+              <div class="collab-banner-text">
+                <strong id="home-invite-heading">Collaboration invite</strong>
+                <p id="home-invite-desc" class="collab-banner-desc"></p>
+              </div>
+              <div class="collab-banner-actions">
+                <button id="home-invite-primary-btn" type="button" class="btn btn-sage">Join room</button>
+                <button id="home-invite-secondary-btn" type="button" class="btn btn-subtle" hidden>
+                  Join in new document
+                </button>
+                <button id="home-invite-dismiss-btn" type="button" class="btn btn-subtle">Dismiss</button>
+              </div>
+            </div>
+
+            <form id="home-join-bar" class="home-join-bar" hidden>
+              <div class="field home-join-field">
+                <label for="home-join-room-input">Join an existing room</label>
+                <div class="site-input-row">
+                  <input
+                    id="home-join-room-input"
+                    type="text"
+                    placeholder="Enter or paste room ID..."
+                    autocomplete="off"
+                    spellcheck="false"
+                  />
+                  <button id="home-join-submit-btn" type="submit" class="btn btn-sage">Join</button>
+                  <button id="home-join-cancel-btn" type="button" class="btn btn-subtle">Cancel</button>
+                </div>
+              </div>
+              <p id="home-join-feedback" class="status-message" role="status" aria-live="polite"></p>
+              <div id="home-join-duplicate-box" class="duplicate-room-box" hidden>
+                <span id="home-join-duplicate-text"></span>
+                <div class="collab-banner-actions">
+                  <button id="home-join-open-existing-btn" type="button" class="btn btn-sage">
+                    Open existing document
+                  </button>
+                  <button id="home-join-create-new-btn" type="button" class="btn btn-subtle">
+                    Join in new document
+                  </button>
+                </div>
+              </div>
+            </form>
+
+            <div class="home-list-header">
+              <h3 class="home-list-heading">Recent documents</h3>
+              <button id="home-view-all-btn" type="button" class="btn-link">View all documents</button>
+            </div>
+
+            <div id="home-error-banner" class="home-error" role="alert" hidden></div>
+
+            <div id="home-doc-list" class="doc-list" hidden></div>
+
+            <div id="home-empty-state" class="empty-state">
+              <div class="empty-state-icon" aria-hidden="true">
+                <i data-lucide="files" class="icon icon-logo"></i>
+              </div>
+              <p class="empty-state-title">No recent documents yet</p>
+              <p class="empty-state-desc">
+                Create a new document or join a room to start writing locally or collaborating in real time.
+              </p>
+            </div>
+          </section>
+        </section>
+
+        <!-- Environment 2: Documents Library -->
+        <section id="documents-view" class="home-content" aria-label="Documents library" hidden>
+          <header class="home-header">
+            <div class="home-title-row">
+              <h1 class="home-title">Documents</h1>
+              <div class="home-actions">
+                <button id="docs-new-doc-btn" type="button" class="btn btn-sage">
+                  <i data-lucide="file-plus" class="icon icon-toolbar"></i>
+                  <span>New document</span>
+                </button>
+              </div>
+            </div>
+            <p class="home-subtitle">
+              Search, sort, rename, duplicate, or delete locally persisted documents.
+            </p>
+          </header>
+
+          <section class="library-controls" aria-label="Filter and sort documents">
+            <div class="search-input-wrap">
+              <i data-lucide="search" class="icon icon-toolbar search-input-icon"></i>
+              <input
+                id="docs-search-input"
+                type="search"
+                class="search-input"
+                placeholder="Search documents by title..."
+                aria-label="Search documents by title"
+                autocomplete="off"
+              />
+              <button
+                id="docs-clear-search-btn"
+                type="button"
+                class="icon-btn search-clear-btn"
+                title="Clear search"
+                aria-label="Clear search"
+                hidden
+              >
+                <i data-lucide="x" class="icon icon-toolbar"></i>
+              </button>
+            </div>
+
+            <div class="sort-control">
+              <label for="docs-sort-select" class="sort-label">Sort</label>
+              <select id="docs-sort-select" class="sort-select" aria-label="Sort documents">
+                <option value="updated_desc">Recently modified</option>
+                <option value="title_asc">Alphabetical (A–Z)</option>
+              </select>
+            </div>
+          </section>
+
+          <div id="docs-error-banner" class="home-error" role="alert" hidden></div>
+
+          <div id="docs-library-list" class="doc-list" hidden></div>
+
+          <div id="docs-empty-state" class="empty-state" hidden>
+            <div class="empty-state-icon" aria-hidden="true">
+              <i data-lucide="files" class="icon icon-logo"></i>
+            </div>
+            <p class="empty-state-title">No saved documents yet</p>
+            <p class="empty-state-desc">
+              Create your first document to save content locally in IndexedDB and share via a collaboration room.
+            </p>
+          </div>
+
+          <div id="docs-no-results-state" class="empty-state" hidden>
+            <div class="empty-state-icon" aria-hidden="true">
+              <i data-lucide="search" class="icon icon-logo"></i>
+            </div>
+            <p class="empty-state-title">No matching documents</p>
+            <p class="empty-state-desc">
+              No saved document titles match your current search.
+            </p>
+            <button id="docs-reset-search-btn" type="button" class="btn btn-subtle">Clear search</button>
+          </div>
+        </section>
+
+        <!-- Environment 2: Document Editor -->
+        <section id="editor-view" class="editor-content" aria-label="Document editor" hidden>
+          <header class="editor-toolbar">
+            <div class="toolbar-left">
+              <span id="toolbar-doc-title" class="toolbar-doc-title">Untitled document</span>
+              <span class="toolbar-divider" aria-hidden="true"></span>
+              <span
+                id="save-status-label"
+                class="toolbar-meta save-status save-status-saved"
+                role="status"
+                aria-live="polite"
+              >Saved</span>
+              <span class="toolbar-meta">Room <strong id="active-room-label">—</strong></span>
+              <span class="toolbar-meta">Site <strong id="active-site-label">—</strong></span>
+              <span class="toolbar-meta char-count">
+                <span id="char-count-value">0</span> chars
+              </span>
+            </div>
+
+            <div class="toolbar-right">
+              <button
+                id="connection-toggle-btn"
+                type="button"
+                class="btn btn-subtle"
+                aria-expanded="true"
+                aria-controls="connection-panel"
+              >
+                <i data-lucide="wifi" class="icon icon-toolbar"></i>
+                <span>Connection</span>
+              </button>
+              <span id="status-badge" class="status-badge status-disconnected">Disconnected</span>
+            </div>
+          </header>
+
+          <section id="connection-panel" class="connection-panel" aria-label="Connection controls">
+            <div class="connection-status-row">
+              <div class="connection-status-summary">
+                <span class="toolbar-meta">
+                  Connection <strong id="panel-connection-state">Disconnected</strong>
+                </span>
+                <span class="toolbar-divider" aria-hidden="true"></span>
+                <span class="toolbar-meta">
+                  Sync <strong id="panel-sync-state">Offline (local edits save)</strong>
+                </span>
+              </div>
+              <div class="connection-actions">
+                <button id="connect-btn" type="button" class="btn btn-sage">Reconnect</button>
+                <button id="disconnect-btn" type="button" class="btn btn-danger-outline" disabled>
+                  Disconnect
+                </button>
+              </div>
+            </div>
+
+            <div class="connection-grid">
+              <div class="field">
+                <label for="ws-url-input">Server URL</label>
+                <input id="ws-url-input" type="text" autocomplete="off" spellcheck="false" />
+              </div>
+
+              <div class="field">
+                <label for="room-id-input">Current Room ID</label>
+                <div class="site-input-row">
+                  <input
+                    id="room-id-input"
+                    type="text"
+                    readonly
+                    autocomplete="off"
+                    spellcheck="false"
+                    aria-label="Current Room ID"
+                  />
+                  <button
+                    id="copy-room-btn"
+                    type="button"
+                    class="btn btn-subtle"
+                    title="Copy room ID"
+                  >
+                    Copy ID
+                  </button>
+                  <button
+                    id="copy-invite-btn"
+                    type="button"
+                    class="btn btn-subtle"
+                    title="Copy shareable invite link"
+                  >
+                    Copy link
+                  </button>
+                </div>
+              </div>
+
+              <div class="field">
+                <label for="site-id-input">Site ID</label>
+                <div class="site-input-row">
+                  <input id="site-id-input" type="text" autocomplete="off" spellcheck="false" />
+                  <button
+                    id="regenerate-site-btn"
+                    type="button"
+                    class="btn btn-subtle btn-icon"
+                    title="Generate new Site ID"
+                    aria-label="Generate new Site ID"
+                  >
+                    <i data-lucide="refresh-cw" class="icon icon-toolbar"></i>
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            <form id="editor-join-form" class="join-room-row">
+              <div class="field join-room-field">
+                <label for="join-room-input">Join an existing room</label>
+                <div class="site-input-row">
+                  <input
+                    id="join-room-input"
+                    type="text"
+                    placeholder="Enter or paste room ID to join..."
+                    autocomplete="off"
+                    spellcheck="false"
+                  />
+                  <button id="join-room-btn" type="submit" class="btn btn-subtle">Join room</button>
+                </div>
+              </div>
+            </form>
+
+            <div id="editor-join-duplicate-box" class="duplicate-room-box" hidden>
+              <span id="editor-join-duplicate-text"></span>
+              <div class="collab-banner-actions">
+                <button id="editor-join-open-existing-btn" type="button" class="btn btn-sage">
+                  Open existing document
+                </button>
+                <button id="editor-join-create-new-btn" type="button" class="btn btn-subtle">
+                  Join in new document
+                </button>
+                <button id="editor-join-cancel-btn" type="button" class="btn btn-subtle">Cancel</button>
+              </div>
+            </div>
+
+            <div id="conflict-recovery-box" class="conflict-recovery-box" role="alert" hidden>
+              <div class="conflict-recovery-text">
+                <strong>Offline edits preserved safely</strong>
+                <p id="conflict-detail-text" class="collab-banner-desc"></p>
+              </div>
+              <div class="collab-banner-actions">
+                <button id="conflict-keep-local-btn" type="button" class="btn btn-subtle">
+                  Keep editing locally
+                </button>
+                <button id="conflict-open-new-btn" type="button" class="btn btn-sage">
+                  Open room in new doc
+                </button>
+                <button id="conflict-discard-sync-btn" type="button" class="btn btn-danger-outline">
+                  Replace local with room
+                </button>
+              </div>
+            </div>
+
+            <p id="status-message" class="status-message" role="status" aria-live="polite"></p>
+            <p id="clipboard-feedback" class="status-message" role="status" aria-live="polite"></p>
+          </section>
+
+          <div class="editor-canvas">
+            <input
+              id="document-title-input"
+              class="document-title"
+              type="text"
+              maxlength="200"
+              value="Untitled document"
+              placeholder="Untitled document"
+              aria-label="Document title"
+              autocomplete="off"
+            />
+            <textarea
+              id="editor-textarea"
+              class="editor-textarea"
+              placeholder="Start writing..."
+              aria-label="Document content"
+              spellcheck="true"
+              disabled
+            ></textarea>
+          </div>
+        </section>
+      </main>
+    </div>
+
+    <!-- Rename Document Dialog -->
+    <div
+      id="rename-modal"
+      class="modal-backdrop"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="rename-modal-title"
+      hidden
+    >
+      <form id="rename-modal-form" class="modal-card">
+        <h2 id="rename-modal-title" class="modal-title">Rename document</h2>
+        <div class="field">
+          <label for="rename-modal-input">Document title</label>
+          <input
+            id="rename-modal-input"
+            type="text"
+            maxlength="200"
+            autocomplete="off"
+            placeholder="Enter document title..."
+          />
+        </div>
+        <p id="rename-modal-error" class="status-message is-error" role="alert"></p>
+        <div class="modal-actions">
+          <button id="rename-modal-cancel-btn" type="button" class="btn btn-subtle">Cancel</button>
+          <button id="rename-modal-save-btn" type="submit" class="btn btn-sage">Rename</button>
+        </div>
+      </form>
+    </div>
+
+    <!-- Delete Confirmation Dialog -->
+    <div
+      id="delete-modal"
+      class="modal-backdrop"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="delete-modal-title"
+      hidden
+    >
+      <div class="modal-card">
+        <h2 id="delete-modal-title" class="modal-title">Delete document</h2>
+        <p id="delete-modal-desc" class="modal-desc"></p>
+        <p id="delete-modal-error" class="status-message is-error" role="alert"></p>
+        <div class="modal-actions">
+          <button id="delete-modal-cancel-btn" type="button" class="btn btn-subtle">Cancel</button>
+          <button id="delete-modal-confirm-btn" type="button" class="btn btn-danger-outline">
+            Delete permanently
+          </button>
+        </div>
+      </div>
+    </div>
+
+    <script type="module" src="./main.js"></script>
+  </body>
+</html>

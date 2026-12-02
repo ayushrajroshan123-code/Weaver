@@ -1,0 +1,1377 @@
+/**
+ * SYNC — Room-Based WebSocket Collaboration Server (with Optional Durable Room Persistence)
+ *
+ * Manages room membership, relays CRDT operations, coordinates late-join
+ * synchronization, and—when configured with a durable room store—persists
+ * per-room CRDT snapshots atomically so rooms survive participant disconnects
+ * and server restarts without falsifying durability acknowledgements.
+ */
+
+import { WebSocketServer, WebSocket } from "ws";
+import { RGADocument, parseKey, isValidSiteId as isValidRgaSiteId } from "../core/rga.js";
+import { createFileRoomStore } from "./room-store.js";
+
+const DEFAULT_MAX_MESSAGE_BYTES = 65536;
+const DEFAULT_MAX_SNAPSHOT_BYTES = 1048576;
+const DEFAULT_MAX_ROOMS = 500;
+const DEFAULT_MAX_CONNECTIONS = 1000;
+const DEFAULT_MAX_CLIENTS_PER_ROOM = 64;
+const DEFAULT_MAX_ROOM_NODES = 50000;
+const DEFAULT_RATE_LIMIT_WINDOW_MS = 1000;
+const DEFAULT_RATE_LIMIT_MAX_MESSAGES = 2000;
+const MAX_ID_LENGTH = 128;
+const MAX_OP_ID_LENGTH = 256;
+const SERVER_SNAPSHOT_SITE_ID = "__server__";
+
+export const DEFAULT_DEV_ALLOWED_ORIGINS = Object.freeze([
+  "http://127.0.0.1:5173",
+  "http://localhost:5173",
+  "http://127.0.0.1:4173",
+  "http://localhost:4173"
+]);
+
+/**
+ * Parses and strictly normalizes an HTTP/HTTPS Origin header or configured URL origin.
+ * Rejects wildcards, non-http(s) protocols, opaque `"null"` origins, credentials,
+ * paths, query strings, fragments, and malformed values.
+ *
+ * @param {any} rawOrigin
+ * @returns {string | null}
+ */
+export function normalizeOrigin(rawOrigin) {
+  if (typeof rawOrigin !== "string") {
+    return null;
+  }
+  const trimmed = rawOrigin.trim();
+  if (trimmed.length === 0 || trimmed === "null" || trimmed.includes("*") || /\s/.test(trimmed)) {
+    return null;
+  }
+  let parsed;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    return null;
+  }
+  if (parsed.username || parsed.password || parsed.search || parsed.hash) {
+    return null;
+  }
+  if (parsed.pathname !== "/" && parsed.pathname !== "") {
+    return null;
+  }
+  if (!parsed.origin || parsed.origin === "null") {
+    return null;
+  }
+  return parsed.origin;
+}
+
+function resolveAllowedOriginSet({ allowedOrigins, requireOriginAllowlist }) {
+  if (allowedOrigins === undefined) {
+    if (requireOriginAllowlist) {
+      throw new Error(
+        "allowedOrigins (ALLOWED_ORIGINS) must be explicitly configured when requireOriginAllowlist is enabled"
+      );
+    }
+    return new Set(DEFAULT_DEV_ALLOWED_ORIGINS);
+  }
+
+  if (!Array.isArray(allowedOrigins)) {
+    throw new TypeError("allowedOrigins must be an array of valid HTTP/HTTPS origin strings");
+  }
+
+  const normalizedSet = new Set();
+  for (const raw of allowedOrigins) {
+    const normalized = normalizeOrigin(raw);
+    if (!normalized) {
+      throw new Error(`Invalid allowed origin "${String(raw)}": must be an exact http/https origin without path or wildcard`);
+    }
+    normalizedSet.add(normalized);
+  }
+
+  if (normalizedSet.size === 0) {
+    throw new Error("allowedOrigins cannot be empty");
+  }
+  return normalizedSet;
+}
+
+function parsePositiveLimit(value, fallback, name) {
+  if (value === undefined) return fallback;
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value <= 0) {
+    throw new TypeError(`${name} must be a positive safe integer`);
+  }
+  return value;
+}
+
+function parseOptionalEnvBoolean(raw, name) {
+  if (raw === undefined || String(raw).trim() === "") return undefined;
+  const cleaned = String(raw).trim().toLowerCase();
+  if (cleaned === "true") return true;
+  if (cleaned === "false") return false;
+  throw new Error(`Invalid boolean value for ${name}: "${raw}" (expected "true" or "false")`);
+}
+
+function parseOptionalEnvInt(raw, name) {
+  if (raw === undefined || String(raw).trim() === "") return undefined;
+  const num = Number(raw);
+  if (!Number.isSafeInteger(num) || num <= 0) {
+    throw new Error(`Invalid positive integer for ${name}: "${raw}"`);
+  }
+  return num;
+}
+
+/**
+ * Resolves WebSocket server configuration safely from environment variables.
+ * Fails loudly on malformed limits/booleans or missing allowlist in production/non-loopback mode.
+ *
+ * @param {Record<string, string | undefined>} [env]
+ * @param {{ defaultDataDir?: string }} [defaults]
+ */
+export function parseServerEnvConfig(env = process.env, { defaultDataDir } = {}) {
+  const host = (env.HOST && env.HOST.trim()) || "127.0.0.1";
+  const port = env.PORT !== undefined && env.PORT.trim() !== "" ? Number(env.PORT) : 8080;
+  if (!Number.isSafeInteger(port) || port < 0 || port > 65535) {
+    throw new Error(`Invalid PORT: "${String(env.PORT)}"`);
+  }
+
+  const storageDir = (env.SYNC_DATA_DIR && env.SYNC_DATA_DIR.trim()) || defaultDataDir;
+  const isLoopbackHost = host === "127.0.0.1" || host === "localhost" || host === "::1";
+  const isProduction = env.NODE_ENV === "production";
+
+  const explicitRequireAllowlist = parseOptionalEnvBoolean(
+    env.REQUIRE_ORIGIN_ALLOWLIST,
+    "REQUIRE_ORIGIN_ALLOWLIST"
+  );
+  const requireOriginAllowlist =
+    explicitRequireAllowlist !== undefined ? explicitRequireAllowlist : isProduction || !isLoopbackHost;
+
+  const allowMissingOrigin = parseOptionalEnvBoolean(env.ALLOW_MISSING_ORIGIN, "ALLOW_MISSING_ORIGIN");
+
+  let allowedOrigins;
+  if (env.ALLOWED_ORIGINS !== undefined && env.ALLOWED_ORIGINS.trim() !== "") {
+    const parts = env.ALLOWED_ORIGINS.split(",").map((item) => item.trim());
+    if (parts.some((item) => item.length === 0)) {
+      throw new Error("ALLOWED_ORIGINS contains an empty entry");
+    }
+    allowedOrigins = parts;
+  }
+
+  if (requireOriginAllowlist && (!allowedOrigins || allowedOrigins.length === 0)) {
+    throw new Error(
+      "ALLOWED_ORIGINS must be configured when NODE_ENV=production, non-loopback HOST, or REQUIRE_ORIGIN_ALLOWLIST=true"
+    );
+  }
+
+  return {
+    host,
+    port,
+    storageDir,
+    allowedOrigins,
+    requireOriginAllowlist,
+    ...(allowMissingOrigin !== undefined ? { allowMissingOrigin } : {}),
+    maxRooms: parseOptionalEnvInt(env.SYNC_MAX_ROOMS, "SYNC_MAX_ROOMS"),
+    maxConnections: parseOptionalEnvInt(env.SYNC_MAX_CONNECTIONS, "SYNC_MAX_CONNECTIONS"),
+    maxClientsPerRoom: parseOptionalEnvInt(env.SYNC_MAX_CLIENTS_PER_ROOM, "SYNC_MAX_CLIENTS_PER_ROOM"),
+    maxRoomNodes: parseOptionalEnvInt(env.SYNC_MAX_ROOM_NODES, "SYNC_MAX_ROOM_NODES"),
+    rateLimitWindowMs: parseOptionalEnvInt(env.SYNC_RATE_LIMIT_WINDOW_MS, "SYNC_RATE_LIMIT_WINDOW_MS"),
+    rateLimitMaxMessages: parseOptionalEnvInt(env.SYNC_RATE_LIMIT_MAX, "SYNC_RATE_LIMIT_MAX")
+  };
+}
+
+function isValidCanonicalKey(key) {
+  try {
+    const parsed = parseKey(key);
+    return isValidRgaSiteId(parsed.siteId);
+  } catch {
+    return false;
+  }
+}
+
+function indexSnapshot(snapshot) {
+  const nodesByKey = new Map();
+  for (const node of Array.isArray(snapshot?.nodes) ? snapshot.nodes : []) {
+    nodesByKey.set(`${node.id.counter}:${node.id.siteId}`, node);
+  }
+  const pendingOpsByKey = new Map();
+  for (const op of Array.isArray(snapshot?.pendingOperations) ? snapshot.pendingOperations : []) {
+    pendingOpsByKey.set(`${op.id.counter}:${op.id.siteId}`, op);
+  }
+  const pendingDelSet = new Set(Array.isArray(snapshot?.pendingDeletions) ? snapshot.pendingDeletions : []);
+  const counter = typeof snapshot?.counter === "number" ? snapshot.counter : 0;
+  return { nodesByKey, pendingOpsByKey, pendingDelSet, counter };
+}
+
+/**
+ * Validates that a peer-provided snapshot lies cleanly within the authoritative
+ * causal interval `[lowerSnapshot (at sync start), upperSnapshot (current server state)]`.
+ *
+ * Prevents a faulty or malicious peer from:
+ * - Omitting authoritative nodes or tombstones committed before sync began
+ * - Fabricating unknown nodes, tombstones, pending ops, or pending deletions
+ * - Altering existing node values, origins, or Lamport counters
+ *
+ * @param {any} peerSnapshot
+ * @param {any} lowerSnapshot
+ * @param {any} upperSnapshot
+ * @returns {{ valid: boolean, reason?: string }}
+ */
+function validatePeerSnapshotAgainstAuthoritative(peerSnapshot, lowerSnapshot, upperSnapshot) {
+  const peer = indexSnapshot(peerSnapshot);
+  const lower = indexSnapshot(lowerSnapshot);
+  const upper = indexSnapshot(upperSnapshot);
+
+  if (peer.counter < lower.counter || peer.counter > upper.counter) {
+    return { valid: false, reason: "Peer snapshot Lamport counter is outside authoritative bounds" };
+  }
+
+  // Lower bound: peer must not omit any node, tombstone, pending op, or pending delete committed at join time
+  for (const [key, lowNode] of lower.nodesByKey.entries()) {
+    const peerNode = peer.nodesByKey.get(key);
+    if (!peerNode) {
+      return { valid: false, reason: `Peer snapshot omitted authoritative node ${key}` };
+    }
+    if (peerNode.originId !== lowNode.originId || peerNode.value !== lowNode.value) {
+      return { valid: false, reason: `Peer snapshot altered node ${key}` };
+    }
+    if (lowNode.deleted && !peerNode.deleted) {
+      return { valid: false, reason: `Peer snapshot omitted authoritative tombstone for ${key}` };
+    }
+  }
+
+  for (const [key, lowOp] of lower.pendingOpsByKey.entries()) {
+    const target = peer.pendingOpsByKey.get(key) || peer.nodesByKey.get(key);
+    if (!target || target.originId !== lowOp.originId || target.value !== lowOp.value) {
+      return { valid: false, reason: `Peer snapshot omitted authoritative pending operation ${key}` };
+    }
+  }
+
+  for (const targetId of lower.pendingDelSet) {
+    const peerNode = peer.nodesByKey.get(targetId);
+    const deletedInPeer = (peerNode && peerNode.deleted === true) || peer.pendingDelSet.has(targetId);
+    if (!deletedInPeer) {
+      return { valid: false, reason: `Peer snapshot omitted authoritative pending deletion ${targetId}` };
+    }
+  }
+
+  // Upper bound: peer must not fabricate unknown nodes, tombstones, pending ops, or pending deletions
+  for (const [key, peerNode] of peer.nodesByKey.entries()) {
+    const upperNode = upper.nodesByKey.get(key);
+    if (!upperNode) {
+      return { valid: false, reason: `Peer snapshot introduced unknown node ${key}` };
+    }
+    if (peerNode.originId !== upperNode.originId || peerNode.value !== upperNode.value) {
+      return { valid: false, reason: `Peer snapshot altered node ${key}` };
+    }
+    if (peerNode.deleted && !upperNode.deleted) {
+      return { valid: false, reason: `Peer snapshot introduced unpersisted tombstone for ${key}` };
+    }
+  }
+
+  for (const [key, peerOp] of peer.pendingOpsByKey.entries()) {
+    const upperTarget = upper.pendingOpsByKey.get(key) || upper.nodesByKey.get(key);
+    if (!upperTarget || upperTarget.originId !== peerOp.originId || upperTarget.value !== peerOp.value) {
+      return { valid: false, reason: `Peer snapshot introduced unknown pending operation ${key}` };
+    }
+  }
+
+  for (const targetId of peer.pendingDelSet) {
+    const upperNode = upper.nodesByKey.get(targetId);
+    const deletedInUpper = (upperNode && upperNode.deleted === true) || upper.pendingDelSet.has(targetId);
+    if (!deletedInUpper) {
+      return { valid: false, reason: `Peer snapshot introduced unknown pending deletion ${targetId}` };
+    }
+  }
+
+  return { valid: true };
+}
+
+function sendJson(ws, payload) {
+  if (ws.readyState === WebSocket.OPEN) {
+    ws.send(JSON.stringify(payload));
+  }
+}
+
+function sendError(ws, code, message, extra = {}) {
+  sendJson(ws, { type: "error", code, message, ...extra });
+}
+
+function createEmptySnapshot() {
+  return {
+    version: 1,
+    counter: 0,
+    nodes: [],
+    pendingDeletions: [],
+    pendingOperations: []
+  };
+}
+
+function isSnapshotNonEmpty(snapshot) {
+  if (!snapshot || typeof snapshot !== "object") return false;
+  if (typeof snapshot.counter === "number" && snapshot.counter > 0) return true;
+  if (Array.isArray(snapshot.nodes) && snapshot.nodes.length > 0) return true;
+  if (Array.isArray(snapshot.pendingOperations) && snapshot.pendingOperations.length > 0) return true;
+  if (Array.isArray(snapshot.pendingDeletions) && snapshot.pendingDeletions.length > 0) return true;
+  return false;
+}
+
+function isValidRoomId(roomId) {
+  return (
+    typeof roomId === "string" &&
+    roomId.trim().length > 0 &&
+    roomId.length <= MAX_ID_LENGTH &&
+    !/[\r\n]/.test(roomId)
+  );
+}
+
+function isValidSiteId(siteId) {
+  return (
+    typeof siteId === "string" &&
+    siteId.length > 0 &&
+    siteId.length <= MAX_ID_LENGTH &&
+    !siteId.includes(":")
+  );
+}
+
+function isValidOperationPayload(op) {
+  if (!op || typeof op !== "object" || Array.isArray(op)) {
+    return false;
+  }
+  if (op.type === "insert") {
+    if (!op.id || typeof op.id !== "object" || Array.isArray(op.id)) return false;
+    if (typeof op.id.counter !== "number" || !Number.isSafeInteger(op.id.counter) || op.id.counter <= 0) {
+      return false;
+    }
+    if (!isValidSiteId(op.id.siteId)) return false;
+    if (
+      typeof op.originId !== "string" ||
+      op.originId.length === 0 ||
+      op.originId.length > MAX_OP_ID_LENGTH ||
+      (op.originId !== "ROOT" && !isValidCanonicalKey(op.originId))
+    ) {
+      return false;
+    }
+    if (typeof op.value !== "string" || Array.from(op.value).length !== 1) {
+      return false;
+    }
+    return true;
+  }
+  if (op.type === "delete") {
+    return (
+      typeof op.targetId === "string" &&
+      op.targetId.length > 0 &&
+      op.targetId.length <= MAX_OP_ID_LENGTH &&
+      op.targetId !== "ROOT" &&
+      isValidCanonicalKey(op.targetId)
+    );
+  }
+  return false;
+}
+
+function validateEnvelope(envelope, boundSiteId) {
+  if (!envelope || typeof envelope !== "object" || Array.isArray(envelope)) {
+    return { code: "INVALID_ENVELOPE", message: "Envelope must be a plain object" };
+  }
+  if (typeof envelope.opId !== "string" || envelope.opId.length === 0 || envelope.opId.length > MAX_OP_ID_LENGTH) {
+    return { code: "INVALID_ENVELOPE", message: "Envelope opId must be a non-empty string" };
+  }
+  if (typeof envelope.fromSiteId !== "string" || envelope.fromSiteId !== boundSiteId) {
+    return {
+      code: "SENDER_MISMATCH",
+      message: "Envelope fromSiteId does not match connection's joined siteId"
+    };
+  }
+  if (typeof envelope.seq !== "number" || !Number.isSafeInteger(envelope.seq) || envelope.seq <= 0) {
+    return { code: "INVALID_ENVELOPE", message: "Envelope seq must be a positive safe integer" };
+  }
+  if (!isValidOperationPayload(envelope.op)) {
+    return { code: "INVALID_ENVELOPE", message: "Envelope op is malformed" };
+  }
+  return null;
+}
+
+function isValidSnapshotPayload(snapshot) {
+  if (!snapshot || typeof snapshot !== "object" || Array.isArray(snapshot)) {
+    return false;
+  }
+  if (snapshot.version !== 1) {
+    return false;
+  }
+  if (typeof snapshot.counter !== "number" || !Number.isSafeInteger(snapshot.counter) || snapshot.counter < 0) {
+    return false;
+  }
+  if (!Array.isArray(snapshot.nodes)) {
+    return false;
+  }
+  for (const node of snapshot.nodes) {
+    if (!node || typeof node !== "object" || Array.isArray(node)) return false;
+    if (!node.id || typeof node.id !== "object" || Array.isArray(node.id)) return false;
+    if (typeof node.id.counter !== "number" || !Number.isSafeInteger(node.id.counter) || node.id.counter <= 0) {
+      return false;
+    }
+    if (!isValidSiteId(node.id.siteId)) return false;
+    if (typeof node.originId !== "string" || node.originId.length === 0 || node.originId.length > MAX_OP_ID_LENGTH) {
+      return false;
+    }
+    if (typeof node.value !== "string" || Array.from(node.value).length !== 1) return false;
+    if (typeof node.deleted !== "boolean") return false;
+  }
+  if (snapshot.pendingDeletions !== undefined && !Array.isArray(snapshot.pendingDeletions)) {
+    return false;
+  }
+  if (snapshot.pendingOperations !== undefined) {
+    if (!Array.isArray(snapshot.pendingOperations)) return false;
+    for (const op of snapshot.pendingOperations) {
+      if (!isValidOperationPayload(op) || op.type !== "insert") return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * Creates a room-based WebSocket server with optional durable room storage.
+ * @param {{
+ *   port?: number,
+ *   host?: string,
+ *   maxMessageBytes?: number,
+ *   maxSnapshotBytes?: number,
+ *   storageDir?: string,
+ *   roomStore?: { loadRoom: Function, saveRoom: Function } | null
+ * }} [options]
+ */
+export function createSyncWebSocketServer(options = {}) {
+  const host = options.host ?? "127.0.0.1";
+  const port = options.port ?? 0;
+  const maxMessageBytes = parsePositiveLimit(options.maxMessageBytes, DEFAULT_MAX_MESSAGE_BYTES, "maxMessageBytes");
+  const maxSnapshotBytes =
+    options.maxSnapshotBytes !== undefined
+      ? parsePositiveLimit(options.maxSnapshotBytes, DEFAULT_MAX_SNAPSHOT_BYTES, "maxSnapshotBytes")
+      : options.maxMessageBytes !== undefined
+        ? maxMessageBytes
+        : DEFAULT_MAX_SNAPSHOT_BYTES;
+
+  const requireOriginAllowlist = options.requireOriginAllowlist === true;
+  const allowMissingOrigin =
+    options.allowMissingOrigin !== undefined ? Boolean(options.allowMissingOrigin) : !requireOriginAllowlist;
+  const allowedOriginSet = resolveAllowedOriginSet({
+    allowedOrigins: options.allowedOrigins,
+    requireOriginAllowlist
+  });
+
+  const maxRooms = parsePositiveLimit(options.maxRooms, DEFAULT_MAX_ROOMS, "maxRooms");
+  const maxConnections = parsePositiveLimit(options.maxConnections, DEFAULT_MAX_CONNECTIONS, "maxConnections");
+  const maxClientsPerRoom = parsePositiveLimit(
+    options.maxClientsPerRoom,
+    DEFAULT_MAX_CLIENTS_PER_ROOM,
+    "maxClientsPerRoom"
+  );
+  const maxRoomNodes = parsePositiveLimit(options.maxRoomNodes, DEFAULT_MAX_ROOM_NODES, "maxRoomNodes");
+  const rateLimitWindowMs = parsePositiveLimit(
+    options.rateLimitWindowMs,
+    DEFAULT_RATE_LIMIT_WINDOW_MS,
+    "rateLimitWindowMs"
+  );
+  const rateLimitMaxMessages = parsePositiveLimit(
+    options.rateLimitMaxMessages,
+    DEFAULT_RATE_LIMIT_MAX_MESSAGES,
+    "rateLimitMaxMessages"
+  );
+
+  const roomStore =
+    options.roomStore !== undefined
+      ? options.roomStore
+      : typeof options.storageDir === "string" && options.storageDir.trim().length > 0
+        ? createFileRoomStore({ dir: options.storageDir })
+        : null;
+
+  /** @type {Map<string, Map<string, WebSocket>>} roomId -> (siteId -> WebSocket) */
+  const rooms = new Map();
+  /** @type {Map<WebSocket, { roomId: string, siteId: string, syncCapable: boolean, synchronized: boolean }>} */
+  const connections = new Map();
+  /** @type {Map<string, { syncId: string, roomId: string, requesterSiteId: string, requesterWs: WebSocket, providerSiteId: string, providerWs: WebSocket | null }>} */
+  const pendingSyncs = new Map();
+  /** @type {Map<string, { persistedExists: boolean, snapshot: any }>} */
+  const roomStates = new Map();
+  /** @type {Map<string, Promise<any>>} */
+  const roomQueues = new Map();
+  /** @type {Set<WebSocket>} */
+  const joiningSockets = new Set();
+  /** @type {WeakMap<WebSocket, { windowStart: number, count: number }>} */
+  const rateStates = new WeakMap();
+
+  let wss = null;
+  let nextSyncSeq = 1;
+  let isShuttingDown = false;
+
+  function enqueueRoomTask(roomId, taskFn) {
+    const prev = roomQueues.get(roomId) ?? Promise.resolve();
+    const next = prev.catch(() => {}).then(() => taskFn());
+    const tracked = next.finally(() => {
+      if (roomQueues.get(roomId) === tracked) {
+        roomQueues.delete(roomId);
+      }
+    });
+    roomQueues.set(roomId, tracked);
+    return next;
+  }
+
+  function findSynchronizedProvider(roomId, excludeWs = null) {
+    const room = rooms.get(roomId);
+    if (!room) return null;
+    for (const [siteId, memberWs] of room.entries()) {
+      if (memberWs === excludeWs) continue;
+      if (memberWs.readyState !== WebSocket.OPEN) continue;
+      const memberState = connections.get(memberWs);
+      if (memberState && memberState.syncCapable && memberState.synchronized) {
+        return { siteId, ws: memberWs };
+      }
+    }
+    return null;
+  }
+
+  function removeConnection(ws) {
+    joiningSockets.delete(ws);
+    const state = connections.get(ws);
+    if (!state) return;
+    connections.delete(ws);
+
+    const room = rooms.get(state.roomId);
+    if (room) {
+      if (room.get(state.siteId) === ws) {
+        room.delete(state.siteId);
+      }
+      if (room.size === 0) {
+        rooms.delete(state.roomId);
+        // Clean cached memory once all queued writes for this room settle
+        void enqueueRoomTask(state.roomId, () => {
+          if (!rooms.has(state.roomId)) {
+            roomStates.delete(state.roomId);
+          }
+        });
+      }
+    }
+
+    for (const [syncId, syncEntry] of pendingSyncs.entries()) {
+      if (syncEntry.requesterWs === ws) {
+        pendingSyncs.delete(syncId);
+        continue;
+      }
+      if (syncEntry.providerWs === ws) {
+        const replacement = findSynchronizedProvider(syncEntry.roomId, syncEntry.requesterWs);
+        if (replacement) {
+          syncEntry.providerSiteId = replacement.siteId;
+          syncEntry.providerWs = replacement.ws;
+          sendJson(replacement.ws, {
+            type: "sync_request",
+            roomId: syncEntry.roomId,
+            syncId,
+            targetSiteId: syncEntry.requesterSiteId
+          });
+        } else {
+          pendingSyncs.delete(syncId);
+          sendError(
+            syncEntry.requesterWs,
+            "SYNC_PROVIDER_DISCONNECTED",
+            "Snapshot provider disconnected before synchronization completed"
+          );
+        }
+      }
+    }
+  }
+
+  async function ensureRoomStateLoaded(roomId) {
+    if (!roomStore) {
+      return { persistedExists: false, snapshot: createEmptySnapshot() };
+    }
+    const existing = roomStates.get(roomId);
+    if (existing) {
+      return existing;
+    }
+    const loaded = await roomStore.loadRoom(roomId);
+    const entry = loaded
+      ? { persistedExists: true, snapshot: loaded.snapshot }
+      : { persistedExists: false, snapshot: createEmptySnapshot() };
+    roomStates.set(roomId, entry);
+    return entry;
+  }
+
+  function handleJoin(ws, msg) {
+    if (connections.has(ws) || joiningSockets.has(ws)) {
+      sendError(ws, "ALREADY_JOINED", "Connection has already joined a room");
+      return;
+    }
+    if (!isValidRoomId(msg.roomId)) {
+      sendError(ws, "INVALID_ROOM", "Invalid or missing roomId");
+      return;
+    }
+    if (!isValidSiteId(msg.siteId)) {
+      sendError(ws, "INVALID_SITE_ID", "Invalid or missing siteId");
+      return;
+    }
+
+    joiningSockets.add(ws);
+
+    void enqueueRoomTask(msg.roomId, async () => {
+      try {
+        if (isShuttingDown || ws.readyState !== WebSocket.OPEN || connections.has(ws)) {
+          return;
+        }
+
+        const existingRoom = rooms.get(msg.roomId);
+        if (!existingRoom && rooms.size >= maxRooms) {
+          sendError(
+            ws,
+            "ROOM_LIMIT_REACHED",
+            `Active room limit (${maxRooms}) reached`
+          );
+          return;
+        }
+        if (existingRoom) {
+          if (existingRoom.has(msg.siteId)) {
+            sendError(
+              ws,
+              "SITE_ID_IN_USE",
+              `siteId "${msg.siteId}" is already active in room "${msg.roomId}"`
+            );
+            return;
+          }
+          if (existingRoom.size >= maxClientsPerRoom) {
+            sendError(
+              ws,
+              "ROOM_FULL",
+              `Room "${msg.roomId}" has reached member limit (${maxClientsPerRoom})`
+            );
+            return;
+          }
+        }
+
+        let roomState = null;
+        if (roomStore) {
+          try {
+            roomState = await ensureRoomStateLoaded(msg.roomId);
+          } catch (loadErr) {
+            sendError(
+              ws,
+              "ROOM_LOAD_FAILED",
+              `Failed to load persisted state for room "${msg.roomId}": ${loadErr.message}`
+            );
+            return;
+          }
+          if (isShuttingDown || ws.readyState !== WebSocket.OPEN || connections.has(ws)) {
+            return;
+          }
+        }
+
+        let room = rooms.get(msg.roomId);
+        if (!room) {
+          if (rooms.size >= maxRooms) {
+            sendError(
+              ws,
+              "ROOM_LIMIT_REACHED",
+              `Active room limit (${maxRooms}) reached`
+            );
+            return;
+          }
+          room = new Map();
+          rooms.set(msg.roomId, room);
+        } else {
+          if (room.has(msg.siteId)) {
+            sendError(
+              ws,
+              "SITE_ID_IN_USE",
+              `siteId "${msg.siteId}" is already active in room "${msg.roomId}"`
+            );
+            return;
+          }
+          if (room.size >= maxClientsPerRoom) {
+            sendError(
+              ws,
+              "ROOM_FULL",
+              `Room "${msg.roomId}" has reached member limit (${maxClientsPerRoom})`
+            );
+            return;
+          }
+        }
+
+        const syncCapable = msg.sync === true;
+        const peerProvider = syncCapable ? findSynchronizedProvider(msg.roomId, ws) : null;
+        const serverHasSnapshot =
+          Boolean(roomStore) &&
+          syncCapable &&
+          !peerProvider &&
+          roomState &&
+          roomState.persistedExists &&
+          isSnapshotNonEmpty(roomState.snapshot);
+        const needsSync = Boolean(peerProvider) || Boolean(serverHasSnapshot);
+
+        room.set(msg.siteId, ws);
+        connections.set(ws, {
+          roomId: msg.roomId,
+          siteId: msg.siteId,
+          syncCapable,
+          synchronized: !needsSync
+        });
+
+        const joinedPayload = {
+          type: "joined",
+          roomId: msg.roomId,
+          siteId: msg.siteId,
+          memberCount: room.size,
+          ...(roomStore ? { durableRooms: true } : {})
+        };
+
+        if (peerProvider) {
+          const syncId = `sync-${nextSyncSeq++}`;
+          pendingSyncs.set(syncId, {
+            syncId,
+            roomId: msg.roomId,
+            requesterSiteId: msg.siteId,
+            requesterWs: ws,
+            providerSiteId: peerProvider.siteId,
+            providerWs: peerProvider.ws,
+            authSnapshotAtJoin: roomState ? structuredClone(roomState.snapshot) : null
+          });
+
+          sendJson(ws, {
+            type: "sync_start",
+            roomId: msg.roomId,
+            syncId
+          });
+          sendJson(ws, joinedPayload);
+          sendJson(peerProvider.ws, {
+            type: "sync_request",
+            roomId: msg.roomId,
+            syncId,
+            targetSiteId: msg.siteId
+          });
+        } else if (serverHasSnapshot) {
+          const syncId = `sync-${nextSyncSeq++}`;
+          pendingSyncs.set(syncId, {
+            syncId,
+            roomId: msg.roomId,
+            requesterSiteId: msg.siteId,
+            requesterWs: ws,
+            providerSiteId: SERVER_SNAPSHOT_SITE_ID,
+            providerWs: null
+          });
+
+          sendJson(ws, {
+            type: "sync_start",
+            roomId: msg.roomId,
+            syncId
+          });
+          sendJson(ws, joinedPayload);
+          sendJson(ws, {
+            type: "sync_snapshot",
+            roomId: msg.roomId,
+            syncId,
+            targetSiteId: msg.siteId,
+            fromSiteId: SERVER_SNAPSHOT_SITE_ID,
+            snapshot: roomState.snapshot
+          });
+        } else {
+          sendJson(ws, joinedPayload);
+        }
+      } finally {
+        joiningSockets.delete(ws);
+        if (!rooms.has(msg.roomId)) {
+          roomStates.delete(msg.roomId);
+        }
+      }
+    });
+  }
+
+  function handleOperation(ws, msg) {
+    const state = connections.get(ws);
+    if (!state) {
+      sendError(ws, "NOT_JOINED", "Must join a room before sending operations");
+      return;
+    }
+    if (!state.synchronized) {
+      sendError(ws, "SYNC_IN_PROGRESS", "Cannot send operations before synchronization completes");
+      return;
+    }
+
+    if (msg.roomId !== undefined && msg.roomId !== state.roomId) {
+      sendError(ws, "ROOM_MISMATCH", "Operation roomId does not match joined room");
+      return;
+    }
+
+    const validationErr = validateEnvelope(msg.envelope, state.siteId);
+    if (validationErr) {
+      sendError(ws, validationErr.code, validationErr.message);
+      return;
+    }
+
+    const targetRoomId = state.roomId;
+    const envelopeCopy = structuredClone(msg.envelope);
+
+    void enqueueRoomTask(targetRoomId, async () => {
+      if (roomStore) {
+        let roomState;
+        try {
+          roomState = await ensureRoomStateLoaded(targetRoomId);
+        } catch (loadErr) {
+          sendError(
+            ws,
+            "PERSISTENCE_FAILED",
+            `Room persistence state unavailable: ${loadErr.message}`,
+            { opId: envelopeCopy.opId, durable: false }
+          );
+          return;
+        }
+
+        const candidateDoc = new RGADocument("_server-applier");
+        try {
+          candidateDoc.importSnapshot(roomState.snapshot);
+        } catch (snapshotErr) {
+          sendError(
+            ws,
+            "PERSISTENCE_FAILED",
+            `Corrupted in-memory room snapshot: ${snapshotErr.message}`,
+            { opId: envelopeCopy.opId, durable: false }
+          );
+          return;
+        }
+
+        let applyResult;
+        try {
+          applyResult = candidateDoc.applyRemote(structuredClone(envelopeCopy.op));
+        } catch (opErr) {
+          sendError(ws, "INVALID_OPERATION", opErr.message, {
+            opId: envelopeCopy.opId,
+            durable: false
+          });
+          return;
+        }
+
+        if (applyResult.status !== "duplicate" || !roomState.persistedExists) {
+          const nextSnapshot = candidateDoc.exportSnapshot();
+          const nodeCount = Math.max(0, candidateDoc.nodes.size - 1);
+          const pendingOpCount = candidateDoc.pendingOpsById.size;
+          if (nodeCount + pendingOpCount > maxRoomNodes) {
+            sendError(
+              ws,
+              "ROOM_CAPACITY_EXCEEDED",
+              `Room "${targetRoomId}" exceeds maximum node limit (${maxRoomNodes})`,
+              { opId: envelopeCopy.opId, durable: false }
+            );
+            return;
+          }
+          if (Buffer.byteLength(JSON.stringify(nextSnapshot), "utf8") > maxSnapshotBytes) {
+            sendError(
+              ws,
+              "ROOM_CAPACITY_EXCEEDED",
+              `Room "${targetRoomId}" exceeds maximum persisted snapshot size (${maxSnapshotBytes} bytes)`,
+              { opId: envelopeCopy.opId, durable: false }
+            );
+            return;
+          }
+          try {
+            await roomStore.saveRoom(targetRoomId, nextSnapshot);
+          } catch (saveErr) {
+            sendError(
+              ws,
+              "PERSISTENCE_FAILED",
+              `Failed to persist room operation: ${saveErr.message}`,
+              { opId: envelopeCopy.opId, durable: false }
+            );
+            return;
+          }
+          roomState.snapshot = nextSnapshot;
+          roomState.persistedExists = true;
+        }
+      }
+
+      const room = rooms.get(targetRoomId);
+      if (room) {
+        const relayMessage = JSON.stringify({
+          type: "operation",
+          roomId: targetRoomId,
+          envelope: envelopeCopy
+        });
+
+        for (const memberWs of room.values()) {
+          if (memberWs === ws) continue;
+          if (memberWs.readyState === WebSocket.OPEN) {
+            memberWs.send(relayMessage);
+          }
+        }
+      }
+
+      if (roomStore && ws.readyState === WebSocket.OPEN && connections.has(ws)) {
+        sendJson(ws, {
+          type: "operation_ack",
+          roomId: targetRoomId,
+          opId: envelopeCopy.opId,
+          durable: true
+        });
+      }
+    });
+  }
+
+  function handleSyncSeed(ws, msg) {
+    const state = connections.get(ws);
+    if (!state) {
+      sendError(ws, "NOT_JOINED", "Must join a room before seeding room state");
+      return;
+    }
+    if (!state.synchronized) {
+      sendError(ws, "SYNC_IN_PROGRESS", "Unsynchronized connection cannot seed room state");
+      return;
+    }
+    if (msg.roomId !== undefined && msg.roomId !== state.roomId) {
+      sendError(ws, "ROOM_MISMATCH", "Seed roomId does not match joined room");
+      return;
+    }
+    if (!isValidSnapshotPayload(msg.snapshot)) {
+      sendError(ws, "INVALID_SNAPSHOT", "Seed snapshot payload is malformed");
+      return;
+    }
+
+    const targetRoomId = state.roomId;
+    const rawSnapshot = structuredClone(msg.snapshot);
+
+    void enqueueRoomTask(targetRoomId, async () => {
+      const currentState = connections.get(ws);
+      if (!currentState || !currentState.synchronized || currentState.roomId !== targetRoomId) {
+        return;
+      }
+
+      if (!roomStore) {
+        sendJson(ws, { type: "room_seeded", roomId: targetRoomId, durable: false });
+        return;
+      }
+
+      let roomState;
+      try {
+        roomState = await ensureRoomStateLoaded(targetRoomId);
+      } catch (loadErr) {
+        sendError(ws, "PERSISTENCE_FAILED", `Room storage error: ${loadErr.message}`, {
+          durable: false
+        });
+        return;
+      }
+
+      if (roomState.persistedExists && isSnapshotNonEmpty(roomState.snapshot)) {
+        sendError(ws, "ROOM_ALREADY_INITIALIZED", "Room already holds persisted state", {
+          durable: false
+        });
+        return;
+      }
+
+      let cleanSnapshot;
+      try {
+        const validator = new RGADocument("_seed-validator");
+        validator.importSnapshot(rawSnapshot);
+        const totalNodes = Math.max(0, validator.nodes.size - 1) + validator.pendingOpsById.size;
+        if (totalNodes > maxRoomNodes) {
+          sendError(
+            ws,
+            "ROOM_CAPACITY_EXCEEDED",
+            `Seed snapshot exceeds maximum node limit (${maxRoomNodes})`,
+            { durable: false }
+          );
+          return;
+        }
+        cleanSnapshot = validator.exportSnapshot();
+        if (Buffer.byteLength(JSON.stringify(cleanSnapshot), "utf8") > maxSnapshotBytes) {
+          sendError(
+            ws,
+            "ROOM_CAPACITY_EXCEEDED",
+            `Seed snapshot exceeds maximum snapshot size (${maxSnapshotBytes} bytes)`,
+            { durable: false }
+          );
+          return;
+        }
+      } catch (snapErr) {
+        sendError(ws, "INVALID_SNAPSHOT", snapErr.message, { durable: false });
+        return;
+      }
+
+      try {
+        await roomStore.saveRoom(targetRoomId, cleanSnapshot);
+      } catch (saveErr) {
+        sendError(
+          ws,
+          "PERSISTENCE_FAILED",
+          `Failed to persist initial room state: ${saveErr.message}`,
+          { durable: false }
+        );
+        return;
+      }
+
+      roomState.snapshot = cleanSnapshot;
+      roomState.persistedExists = true;
+      sendJson(ws, { type: "room_seeded", roomId: targetRoomId, durable: true });
+    });
+  }
+
+  function handleSyncSnapshot(ws, msg) {
+    const state = connections.get(ws);
+    if (!state) {
+      sendError(ws, "NOT_JOINED", "Must join a room before sending a snapshot");
+      return;
+    }
+    if (!state.synchronized) {
+      sendError(ws, "UNAUTHORIZED_SNAPSHOT", "Unsynchronized connection cannot provide snapshots");
+      return;
+    }
+    if (typeof msg.syncId !== "string" || msg.syncId.length === 0) {
+      sendError(ws, "INVALID_SYNC", "Missing syncId on sync_snapshot");
+      return;
+    }
+
+    const syncEntry = pendingSyncs.get(msg.syncId);
+    if (!syncEntry || syncEntry.providerWs !== ws || syncEntry.roomId !== state.roomId) {
+      sendError(ws, "UNAUTHORIZED_SNAPSHOT", "Unexpected or unauthorized sync_snapshot");
+      return;
+    }
+    if (msg.roomId !== undefined && msg.roomId !== syncEntry.roomId) {
+      sendError(ws, "ROOM_MISMATCH", "Snapshot roomId does not match active synchronization");
+      return;
+    }
+    if (msg.targetSiteId !== undefined && msg.targetSiteId !== syncEntry.requesterSiteId) {
+      sendError(ws, "INVALID_SYNC", "Snapshot targetSiteId does not match active synchronization");
+      return;
+    }
+    if (msg.fromSiteId !== undefined && msg.fromSiteId !== state.siteId) {
+      sendError(ws, "SENDER_MISMATCH", "Snapshot fromSiteId does not match provider siteId");
+      return;
+    }
+    if (!isValidSnapshotPayload(msg.snapshot)) {
+      sendError(ws, "INVALID_SNAPSHOT", "Snapshot payload is malformed");
+      return;
+    }
+
+    let cleanSnapshot;
+    try {
+      const validator = new RGADocument("_sync-snapshot-validator");
+      validator.importSnapshot(msg.snapshot);
+      const totalNodes = Math.max(0, validator.nodes.size - 1) + validator.pendingOpsById.size;
+      if (totalNodes > maxRoomNodes) {
+        sendError(ws, "ROOM_CAPACITY_EXCEEDED", `Snapshot exceeds maximum node limit (${maxRoomNodes})`);
+        return;
+      }
+      cleanSnapshot = validator.exportSnapshot();
+      if (Buffer.byteLength(JSON.stringify(cleanSnapshot), "utf8") > maxSnapshotBytes) {
+        sendError(ws, "ROOM_CAPACITY_EXCEEDED", `Snapshot exceeds maximum size (${maxSnapshotBytes} bytes)`);
+        return;
+      }
+    } catch (snapErr) {
+      sendError(ws, "INVALID_SNAPSHOT", `Snapshot validation failed: ${snapErr.message}`);
+      return;
+    }
+
+    if (roomStore) {
+      const targetRoomId = syncEntry.roomId;
+      void enqueueRoomTask(targetRoomId, async () => {
+        const currentProviderState = connections.get(ws);
+        const currentSyncEntry = pendingSyncs.get(msg.syncId);
+        if (
+          isShuttingDown ||
+          ws.readyState !== WebSocket.OPEN ||
+          !currentProviderState ||
+          !currentProviderState.synchronized ||
+          currentProviderState.roomId !== targetRoomId ||
+          !currentSyncEntry ||
+          currentSyncEntry !== syncEntry ||
+          currentSyncEntry.providerWs !== ws
+        ) {
+          return;
+        }
+
+        const authState = await ensureRoomStateLoaded(targetRoomId);
+        const lowerBound = currentSyncEntry.authSnapshotAtJoin ?? authState.snapshot;
+        const check = validatePeerSnapshotAgainstAuthoritative(cleanSnapshot, lowerBound, authState.snapshot);
+        if (!check.valid) {
+          sendError(ws, "INVALID_SNAPSHOT", check.reason || "Peer snapshot conflicts with authoritative room state");
+          return;
+        }
+
+        sendJson(currentSyncEntry.requesterWs, {
+          type: "sync_snapshot",
+          roomId: currentSyncEntry.roomId,
+          syncId: currentSyncEntry.syncId,
+          targetSiteId: currentSyncEntry.requesterSiteId,
+          fromSiteId: state.siteId,
+          snapshot: cleanSnapshot
+        });
+      });
+      return;
+    }
+
+    sendJson(syncEntry.requesterWs, {
+      type: "sync_snapshot",
+      roomId: syncEntry.roomId,
+      syncId: syncEntry.syncId,
+      targetSiteId: syncEntry.requesterSiteId,
+      fromSiteId: state.siteId,
+      snapshot: cleanSnapshot
+    });
+  }
+
+  function handleSyncAck(ws, msg) {
+    const state = connections.get(ws);
+    if (!state) {
+      sendError(ws, "NOT_JOINED", "Must join a room before acknowledging synchronization");
+      return;
+    }
+    if (typeof msg.syncId !== "string" || msg.syncId.length === 0) {
+      sendError(ws, "INVALID_SYNC", "Missing syncId on sync_ack");
+      return;
+    }
+
+    const syncEntry = pendingSyncs.get(msg.syncId);
+    if (!syncEntry || syncEntry.requesterWs !== ws || syncEntry.roomId !== state.roomId) {
+      sendError(ws, "INVALID_SYNC", "Unknown or mismatched sync_ack");
+      return;
+    }
+
+    pendingSyncs.delete(msg.syncId);
+    state.synchronized = true;
+
+    sendJson(ws, {
+      type: "sync_complete",
+      roomId: state.roomId,
+      syncId: msg.syncId
+    });
+  }
+
+  function checkRateLimit(ws) {
+    const nowMs = Date.now();
+    let bucket = rateStates.get(ws);
+    if (!bucket || nowMs - bucket.windowStart >= rateLimitWindowMs) {
+      bucket = { windowStart: nowMs, count: 1 };
+      rateStates.set(ws, bucket);
+      return true;
+    }
+    bucket.count += 1;
+    return bucket.count <= rateLimitMaxMessages;
+  }
+
+  function handleMessage(ws, rawData, isBinary) {
+    if (!checkRateLimit(ws)) {
+      sendError(
+        ws,
+        "RATE_LIMIT_EXCEEDED",
+        `Rate limit exceeded: max ${rateLimitMaxMessages} messages per ${rateLimitWindowMs}ms`
+      );
+      return;
+    }
+
+    if (isBinary) {
+      sendError(ws, "INVALID_MESSAGE", "Binary frames are not supported");
+      return;
+    }
+
+    const byteLength = Buffer.isBuffer(rawData)
+      ? rawData.byteLength
+      : Buffer.byteLength(String(rawData), "utf8");
+
+    if (byteLength > maxSnapshotBytes) {
+      sendError(ws, "PAYLOAD_TOO_LARGE", `Message exceeds max size of ${maxSnapshotBytes} bytes`);
+      return;
+    }
+
+    let msg;
+    try {
+      msg = JSON.parse(rawData.toString("utf8"));
+    } catch {
+      sendError(ws, "INVALID_MESSAGE", "Message must be valid JSON");
+      return;
+    }
+
+    if (!msg || typeof msg !== "object" || Array.isArray(msg)) {
+      sendError(ws, "INVALID_MESSAGE", "Message must be a JSON object");
+      return;
+    }
+
+    const isSnapshotEnvelope = msg.type === "sync_snapshot" || msg.type === "sync_seed";
+    if (!isSnapshotEnvelope && byteLength > maxMessageBytes) {
+      sendError(ws, "PAYLOAD_TOO_LARGE", `Message exceeds max size of ${maxMessageBytes} bytes`);
+      return;
+    }
+
+    if (msg.type === "join") {
+      handleJoin(ws, msg);
+    } else if (msg.type === "operation") {
+      handleOperation(ws, msg);
+    } else if (msg.type === "sync_snapshot") {
+      handleSyncSnapshot(ws, msg);
+    } else if (msg.type === "sync_ack") {
+      handleSyncAck(ws, msg);
+    } else if (msg.type === "sync_seed") {
+      handleSyncSeed(ws, msg);
+    } else {
+      sendError(ws, "INVALID_MESSAGE", `Unsupported message type: "${String(msg.type)}"`);
+    }
+  }
+
+  return {
+    /**
+     * Starts listening for WebSocket connections.
+     * @returns {Promise<{ host: string, port: number, url: string }>}
+     */
+    start() {
+      if (wss) {
+        throw new Error("WebSocket server is already started");
+      }
+
+      isShuttingDown = false;
+      return new Promise((resolve, reject) => {
+        const frameLimit = Math.max(maxSnapshotBytes * 2, maxMessageBytes * 4, 131072);
+        wss = new WebSocketServer({
+          host,
+          port,
+          maxPayload: frameLimit,
+          verifyClient: (info, done) => {
+            if (isShuttingDown) {
+              done(false, 503, "Server is shutting down");
+              return;
+            }
+            const rawOrigin = info.req?.headers?.origin;
+            if (rawOrigin === undefined) {
+              if (!allowMissingOrigin) {
+                done(false, 403, "Origin header is required");
+                return;
+              }
+            } else {
+              const normalized = normalizeOrigin(rawOrigin);
+              if (!normalized || !allowedOriginSet.has(normalized)) {
+                done(false, 403, "Origin not allowed");
+                return;
+              }
+            }
+            if (wss && wss.clients.size >= maxConnections) {
+              done(false, 503, "Server connection limit reached");
+              return;
+            }
+            done(true);
+          }
+        });
+
+        const onStartupError = (err) => {
+          reject(err);
+        };
+
+        wss.once("error", onStartupError);
+        wss.once("listening", () => {
+          wss.off("error", onStartupError);
+          const addr = wss.address();
+          const boundPort = typeof addr === "object" && addr ? addr.port : port;
+          resolve({
+            host,
+            port: boundPort,
+            url: `ws://${host}:${boundPort}`
+          });
+        });
+
+        wss.on("connection", (ws) => {
+          ws.on("message", (data, isBinary) => {
+            handleMessage(ws, data, isBinary);
+          });
+          ws.on("close", () => {
+            removeConnection(ws);
+          });
+          ws.on("error", () => {
+            removeConnection(ws);
+          });
+        });
+      });
+    },
+
+    /**
+     * Drains in-flight room persistence tasks, closes active client connections,
+     * and shuts down the WebSocket server cleanly.
+     * @returns {Promise<void>}
+     */
+    async close() {
+      if (!wss) {
+        return;
+      }
+      isShuttingDown = true;
+      const server = wss;
+      wss = null;
+
+      for (const client of server.clients) {
+        client.terminate();
+      }
+
+      if (roomQueues.size > 0) {
+        await Promise.allSettled(Array.from(roomQueues.values()));
+      }
+
+      rooms.clear();
+      connections.clear();
+      pendingSyncs.clear();
+      roomStates.clear();
+      joiningSockets.clear();
+
+      await new Promise((resolve, reject) => {
+        server.close((err) => {
+          if (err) reject(err);
+          else resolve();
+        });
+      });
+    },
+
+    /**
+     * Returns an array of siteIds currently joined in the specified room.
+     * @param {string} roomId
+     * @returns {string[]}
+     */
+    getRoomMembers(roomId) {
+      const room = rooms.get(roomId);
+      return room ? Array.from(room.keys()) : [];
+    },
+
+    /**
+     * Returns the number of active non-empty rooms.
+     * @returns {number}
+     */
+    getRoomCount() {
+      return rooms.size;
+    },
+
+    /**
+     * Returns the number of cached room state entries currently held in memory.
+     * @returns {number}
+     */
+    getCachedRoomStateCount() {
+      return roomStates.size;
+    },
+
+    /**
+     * Returns whether a cached room state entry exists in memory for the room.
+     * @param {string} roomId
+     * @returns {boolean}
+     */
+    hasCachedRoomState(roomId) {
+      return roomStates.has(roomId);
+    },
+
+    /**
+     * Returns the number of active connected WebSocket clients in `wss.clients`.
+     * @returns {number}
+     */
+    getConnectionCount() {
+      return wss ? wss.clients.size : 0;
+    },
+
+    /**
+     * Returns whether a specific member in a room has completed synchronization.
+     * @param {string} roomId
+     * @param {string} siteId
+     * @returns {boolean}
+     */
+    isMemberSynchronized(roomId, siteId) {
+      const room = rooms.get(roomId);
+      if (!room) return false;
+      const ws = room.get(siteId);
+      if (!ws) return false;
+      const state = connections.get(ws);
+      return Boolean(state && state.synchronized);
+    }
+  };
+}
