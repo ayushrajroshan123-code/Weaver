@@ -1,5 +1,5 @@
 /**
- * SYNC — Client-Side WebSocket Transport Adapter
+ * WEAVER — Client-Side WebSocket Transport Adapter
  *
  * Implements the ReplicaSession transport interface (`send(envelope)`) over
  * a WebSocket connection, manages room join and late-join synchronization

@@ -1,5 +1,5 @@
 /**
- * SYNC — Emergency Synchronous Draft Recovery Buffer
+ * WEAVER — Emergency Synchronous Draft Recovery Buffer
  *
  * Captures pending uncommitted edits synchronously during browser unload
  * (`beforeunload` / `pagehide` / `visibilitychange`) when asynchronous IndexedDB

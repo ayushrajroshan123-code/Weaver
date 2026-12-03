@@ -3,36 +3,35 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>Sync — Collaborative Plain-Text Editor</title>
+    <title>Weaver — Collaborative Plain-Text Editor</title>
     <link rel="stylesheet" href="./styles.css" />
   </head>
   <body>
     <div class="app-shell">
+      <div id="sidebar-backdrop" class="sidebar-backdrop" hidden aria-hidden="true"></div>
       <aside id="sidebar" class="sidebar" aria-label="Primary navigation">
         <div class="sidebar-header">
           <button
             id="nav-home-brand"
             type="button"
             class="brand-btn"
-            title="Sync — Return to Home"
-            aria-label="Sync — Return to Home"
+            data-tooltip="Weaver — Return to Recent"
+            aria-label="Weaver — Return to Recent"
           >
             <span class="brand-mark" aria-hidden="true">
               <i data-lucide="command" class="icon icon-logo"></i>
             </span>
-            <span class="brand-name sidebar-label">Sync</span>
+            <span class="brand-name sidebar-label">Weaver</span>
           </button>
 
           <button
-            id="sidebar-toggle-btn"
+            id="mobile-drawer-close-btn"
             type="button"
-            class="icon-btn sidebar-toggle"
-            title="Collapse sidebar"
-            aria-label="Collapse sidebar"
-            aria-expanded="true"
+            class="icon-btn mobile-drawer-close"
+            title="Close navigation menu"
+            aria-label="Close navigation menu"
           >
-            <i data-lucide="panel-left-close" class="icon icon-sidebar icon-collapse"></i>
-            <i data-lucide="panel-left-open" class="icon icon-sidebar icon-expand"></i>
+            <i data-lucide="x" class="icon icon-sidebar"></i>
           </button>
         </div>
 
@@ -41,7 +40,7 @@
             id="sidebar-new-doc-btn"
             type="button"
             class="sidebar-item"
-            title="New document"
+            data-tooltip="New document"
             aria-label="New document"
           >
             <i data-lucide="file-plus" class="icon icon-sidebar"></i>
@@ -52,7 +51,7 @@
             id="sidebar-search-btn"
             type="button"
             class="sidebar-item"
-            title="Search documents"
+            data-tooltip="Search"
             aria-label="Search documents"
           >
             <i data-lucide="search" class="icon icon-sidebar"></i>
@@ -67,18 +66,19 @@
             id="nav-home-btn"
             type="button"
             class="sidebar-item active"
-            title="Home"
-            aria-label="Home"
+            data-tooltip="Recent"
+            aria-label="Recent"
+            aria-current="page"
           >
-            <i data-lucide="home" class="icon icon-sidebar"></i>
-            <span class="sidebar-label">Home</span>
+            <i data-lucide="clock" class="icon icon-sidebar"></i>
+            <span class="sidebar-label">Recent</span>
           </button>
 
           <button
             id="nav-documents-btn"
             type="button"
             class="sidebar-item"
-            title="Documents"
+            data-tooltip="Documents"
             aria-label="Documents"
           >
             <i data-lucide="files" class="icon icon-sidebar"></i>
@@ -93,11 +93,18 @@
             aria-label="Shared (not yet available)"
             aria-disabled="true"
             disabled
+            hidden
           >
             <i data-lucide="users" class="icon icon-sidebar"></i>
             <span class="sidebar-label">Shared</span>
           </button>
         </nav>
+
+        <section class="sidebar-section sidebar-recent-section" aria-label="Recently edited documents">
+          <div class="sidebar-section-label">RECENTLY EDITED</div>
+          <div id="sidebar-recent-list" class="sidebar-recent-list" hidden></div>
+          <p id="sidebar-recent-empty" class="sidebar-recent-empty">No documents yet</p>
+        </section>
 
         <div class="sidebar-bottom">
           <button
@@ -108,19 +115,51 @@
             aria-label="Settings (not yet available)"
             aria-disabled="true"
             disabled
+            hidden
           >
             <i data-lucide="settings" class="icon icon-sidebar"></i>
             <span class="sidebar-label">Settings</span>
+          </button>
+
+          <button
+            id="sidebar-toggle-btn"
+            type="button"
+            class="sidebar-item sidebar-toggle"
+            data-tooltip="Collapse sidebar"
+            aria-label="Collapse sidebar"
+            aria-expanded="true"
+            aria-controls="sidebar"
+          >
+            <i data-lucide="panel-left-close" class="icon icon-sidebar icon-collapse"></i>
+            <i data-lucide="panel-left-open" class="icon icon-sidebar icon-expand"></i>
+            <span id="sidebar-toggle-label" class="sidebar-label">Collapse</span>
           </button>
         </div>
       </aside>
 
       <main class="main-content">
+        <header class="mobile-topbar" aria-label="Mobile navigation">
+          <button
+            id="mobile-menu-btn"
+            type="button"
+            class="icon-btn mobile-menu-btn"
+            title="Open navigation menu"
+            aria-label="Open navigation menu"
+            aria-expanded="false"
+            aria-controls="sidebar"
+          >
+            <i data-lucide="menu" class="icon icon-sidebar"></i>
+          </button>
+          <span class="mobile-topbar-brand">Weaver</span>
+        </header>
         <!-- Environment 1: Home Workspace -->
-        <section id="home-view" class="home-content" aria-label="Home workspace">
+        <section id="home-view" class="home-content" aria-label="Your workspace">
           <header class="home-header">
             <div class="home-title-row">
-              <h1 class="home-title">Home</h1>
+              <div class="home-intro">
+                <h1 class="home-title">Your workspace</h1>
+                <p class="home-subtitle">Pick up where you left off.</p>
+              </div>
               <div class="home-actions">
                 <button id="home-join-room-toggle-btn" type="button" class="btn btn-subtle">
                   <span>Join room</span>
@@ -131,15 +170,9 @@
                 </button>
               </div>
             </div>
-            <div class="home-intro">
-              <h2 class="home-section-heading">Welcome to Sync</h2>
-              <p class="home-subtitle">
-                Create, manage, and collaborate on local-first plain-text documents backed by Sync's RGA CRDT.
-              </p>
-            </div>
           </header>
 
-          <section class="home-recent-section" aria-label="Recent documents">
+          <section class="home-recent-section" aria-label="Recently edited documents">
             <div id="home-invite-banner" class="collab-banner" role="region" aria-label="Room invitation" hidden>
               <div class="collab-banner-text">
                 <strong id="home-invite-heading">Collaboration invite</strong>
@@ -184,22 +217,50 @@
             </form>
 
             <div class="home-list-header">
-              <h3 class="home-list-heading">Recent documents</h3>
+              <h2 class="home-list-heading">Recently edited</h2>
               <button id="home-view-all-btn" type="button" class="btn-link">View all documents</button>
             </div>
 
             <div id="home-error-banner" class="home-error" role="alert" hidden></div>
 
-            <div id="home-doc-list" class="doc-list" hidden></div>
-
-            <div id="home-empty-state" class="empty-state">
-              <div class="empty-state-icon" aria-hidden="true">
-                <i data-lucide="files" class="icon icon-logo"></i>
+            <div
+              id="home-loading-state"
+              class="home-cards-grid home-loading-grid"
+              aria-busy="true"
+              aria-label="Loading recently edited documents"
+              hidden
+            >
+              <div class="home-skeleton-card" aria-hidden="true">
+                <div class="skeleton-bar skeleton-icon"></div>
+                <div class="skeleton-bar skeleton-title"></div>
+                <div class="skeleton-bar skeleton-meta"></div>
               </div>
-              <p class="empty-state-title">No recent documents yet</p>
+              <div class="home-skeleton-card" aria-hidden="true">
+                <div class="skeleton-bar skeleton-icon"></div>
+                <div class="skeleton-bar skeleton-title"></div>
+                <div class="skeleton-bar skeleton-meta"></div>
+              </div>
+              <div class="home-skeleton-card" aria-hidden="true">
+                <div class="skeleton-bar skeleton-icon"></div>
+                <div class="skeleton-bar skeleton-title"></div>
+                <div class="skeleton-bar skeleton-meta"></div>
+              </div>
+            </div>
+
+            <div id="home-doc-list" class="home-cards-grid" hidden></div>
+
+            <div id="home-empty-state" class="empty-state" hidden>
+              <div class="empty-state-icon" aria-hidden="true">
+                <i data-lucide="file-text" class="icon icon-logo"></i>
+              </div>
+              <p class="empty-state-title">No documents yet</p>
               <p class="empty-state-desc">
-                Create a new document or join a room to start writing locally or collaborating in real time.
+                Create a new document to start writing locally, or join a room to collaborate in real time.
               </p>
+              <button id="home-empty-new-doc-btn" type="button" class="btn btn-sage empty-state-cta">
+                <i data-lucide="file-plus" class="icon icon-toolbar"></i>
+                <span>New document</span>
+              </button>
             </div>
           </section>
         </section>
@@ -208,7 +269,12 @@
         <section id="documents-view" class="home-content" aria-label="Documents library" hidden>
           <header class="home-header">
             <div class="home-title-row">
-              <h1 class="home-title">Documents</h1>
+              <div class="home-intro">
+                <h1 class="home-title">Documents</h1>
+                <p class="home-subtitle">
+                  Search, sort, rename, duplicate, or delete locally persisted documents.
+                </p>
+              </div>
               <div class="home-actions">
                 <button id="docs-new-doc-btn" type="button" class="btn btn-sage">
                   <i data-lucide="file-plus" class="icon icon-toolbar"></i>
@@ -216,9 +282,6 @@
                 </button>
               </div>
             </div>
-            <p class="home-subtitle">
-              Search, sort, rename, duplicate, or delete locally persisted documents.
-            </p>
           </header>
 
           <section class="library-controls" aria-label="Filter and sort documents">
@@ -255,7 +318,15 @@
 
           <div id="docs-error-banner" class="home-error" role="alert" hidden></div>
 
-          <div id="docs-library-list" class="doc-list" hidden></div>
+          <div id="docs-table-shell" class="docs-table-shell" hidden>
+            <div class="docs-table-header" aria-hidden="true">
+              <span>Name</span>
+              <span>Last edited</span>
+              <span class="docs-col-right">Length</span>
+              <span class="docs-col-right">Actions</span>
+            </div>
+            <div id="docs-library-list" class="doc-list docs-table-rows" hidden></div>
+          </div>
 
           <div id="docs-empty-state" class="empty-state" hidden>
             <div class="empty-state-icon" aria-hidden="true">
@@ -263,8 +334,12 @@
             </div>
             <p class="empty-state-title">No saved documents yet</p>
             <p class="empty-state-desc">
-              Create your first document to save content locally in IndexedDB and share via a collaboration room.
+              Create your first document to save content locally in this browser and share via a collaboration room.
             </p>
+            <button id="docs-empty-new-doc-btn" type="button" class="btn btn-sage empty-state-cta">
+              <i data-lucide="file-plus" class="icon icon-toolbar"></i>
+              <span>New document</span>
+            </button>
           </div>
 
           <div id="docs-no-results-state" class="empty-state" hidden>
@@ -290,19 +365,74 @@
                 class="toolbar-meta save-status save-status-saved"
                 role="status"
                 aria-live="polite"
-              >Saved</span>
+                title="Saved locally in this browser (IndexedDB); does not confirm server delivery."
+              >Saved to browser</span>
+              <span class="toolbar-divider" aria-hidden="true"></span>
               <span class="toolbar-meta">Room <strong id="active-room-label">—</strong></span>
               <span class="toolbar-meta">Site <strong id="active-site-label">—</strong></span>
-              <span class="toolbar-meta char-count">
-                <span id="char-count-value">0</span> chars
-              </span>
             </div>
 
             <div class="toolbar-right">
+              <div class="diagnostics-anchor">
+                <button
+                  id="diagnostics-toggle-btn"
+                  type="button"
+                  class="btn btn-subtle toolbar-btn"
+                  aria-expanded="false"
+                  aria-controls="diagnostics-popover"
+                  aria-haspopup="dialog"
+                >
+                  <i data-lucide="activity" class="icon icon-toolbar"></i>
+                  <span>Diagnostics</span>
+                </button>
+
+                <div
+                  id="diagnostics-popover"
+                  class="diagnostics-popover"
+                  role="dialog"
+                  aria-label="Session diagnostics"
+                  hidden
+                >
+                  <div class="diagnostics-header">
+                    <span class="diagnostics-title">Session diagnostics</span>
+                    <button
+                      id="diagnostics-close-btn"
+                      type="button"
+                      class="diagnostics-close-btn"
+                      aria-label="Close diagnostics"
+                    >
+                      <i data-lucide="x" class="icon icon-sm"></i>
+                    </button>
+                  </div>
+                  <dl class="diagnostics-list">
+                    <div class="diagnostics-row">
+                      <dt>Site ID</dt>
+                      <dd id="diag-site-id">—</dd>
+                    </div>
+                    <div class="diagnostics-row">
+                      <dt>Lamport counter</dt>
+                      <dd id="diag-counter">0</dd>
+                    </div>
+                    <div class="diagnostics-row">
+                      <dt>Operations sent</dt>
+                      <dd id="diag-ops-sent">0</dd>
+                    </div>
+                    <div class="diagnostics-row">
+                      <dt>Operations received</dt>
+                      <dd id="diag-ops-received">0</dd>
+                    </div>
+                    <div class="diagnostics-row">
+                      <dt>Pending CRDT deps</dt>
+                      <dd id="diag-pending-deps">0</dd>
+                    </div>
+                  </dl>
+                </div>
+              </div>
+
               <button
                 id="connection-toggle-btn"
                 type="button"
-                class="btn btn-subtle"
+                class="btn btn-subtle toolbar-btn"
                 aria-expanded="true"
                 aria-controls="connection-panel"
               >
@@ -321,7 +451,7 @@
                 </span>
                 <span class="toolbar-divider" aria-hidden="true"></span>
                 <span class="toolbar-meta">
-                  Sync <strong id="panel-sync-state">Offline (local edits save)</strong>
+                  Room session <strong id="panel-sync-state">Offline (local edits save to browser)</strong>
                 </span>
               </div>
               <div class="connection-actions">
@@ -456,6 +586,20 @@
               disabled
             ></textarea>
           </div>
+
+          <footer class="editor-status-bar" aria-label="Document statistics">
+            <div class="editor-status-metrics">
+              <span class="editor-status-item">
+                <strong id="word-count-value">0</strong>
+                <span id="word-count-unit">words</span>
+              </span>
+              <span class="editor-status-divider" aria-hidden="true"></span>
+              <span class="editor-status-item char-count">
+                <strong id="char-count-value">0</strong>
+                <span id="char-count-unit">characters</span>
+              </span>
+            </div>
+          </footer>
         </section>
       </main>
     </div>
@@ -507,6 +651,51 @@
           <button id="delete-modal-confirm-btn" type="button" class="btn btn-danger-outline">
             Delete permanently
           </button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Command Palette -->
+    <div
+      id="command-palette-modal"
+      class="modal-backdrop command-palette-backdrop"
+      role="dialog"
+      aria-modal="true"
+      aria-label="Command palette"
+      hidden
+    >
+      <div class="command-palette-card">
+        <div class="command-palette-search-row">
+          <i data-lucide="search" class="icon icon-toolbar command-palette-search-icon"></i>
+          <input
+            id="command-palette-input"
+            class="command-palette-input"
+            type="text"
+            placeholder="Type a command…"
+            aria-label="Search commands"
+            aria-autocomplete="list"
+            aria-controls="command-palette-list"
+            autocomplete="off"
+            spellcheck="false"
+          />
+          <kbd class="command-palette-kbd">Esc</kbd>
+        </div>
+
+        <div
+          id="command-palette-list"
+          class="command-palette-list"
+          role="listbox"
+          aria-label="Available commands"
+        ></div>
+
+        <div id="command-palette-empty" class="command-palette-empty" hidden>
+          No matching commands.
+        </div>
+
+        <div class="command-palette-footer" aria-hidden="true">
+          <span><kbd class="command-palette-kbd">↑</kbd><kbd class="command-palette-kbd">↓</kbd> Navigate</span>
+          <span><kbd class="command-palette-kbd">↵</kbd> Run</span>
+          <span><kbd id="command-palette-shortcut-hint" class="command-palette-kbd">Ctrl+K</kbd> Toggle</span>
         </div>
       </div>
     </div>

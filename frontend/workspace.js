@@ -1,5 +1,5 @@
 /**
- * SYNC — Workspace Filtering, Sorting & Document Action Helpers
+ * WEAVER — Workspace Filtering, Sorting & Document Action Helpers
  *
  * Pure functions operating on persisted document metadata records without
  * mutating records or interfering with active CRDT / WebSocket sessions.
@@ -115,4 +115,70 @@ export function buildDuplicateTitle(sourceTitle) {
     return `${base}${suffix}`;
   }
   return `${base.slice(0, MAX_TITLE_LENGTH - suffix.length).trimEnd()}${suffix}`;
+}
+
+export const HOME_CARD_COLORS = Object.freeze([
+  "blue",
+  "sage",
+  "lavender",
+  "peach",
+  "yellow",
+  "rose"
+]);
+
+function hashDocumentId(docId) {
+  const text = typeof docId === "string" ? docId : String(docId ?? "");
+  let hash = 2166136261;
+  for (let i = 0; i < text.length; i += 1) {
+    hash ^= text.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  return hash >>> 0;
+}
+
+/**
+ * Deterministically assigns each document in `docs` a pastel colour key from
+ * `HOME_CARD_COLORS` based on its `id`, probing forward across the 6-colour
+ * palette so visible neighbouring cards do not share the same colour.
+ *
+ * @param {Array<any>} docs
+ * @returns {Map<string, string>} Map of `doc.id` -> pastel colour name
+ */
+export function assignDocumentCardColors(docs) {
+  const assignments = new Map();
+  if (!Array.isArray(docs) || docs.length === 0) {
+    return assignments;
+  }
+
+  const paletteSize = HOME_CARD_COLORS.length;
+  const usedInCycle = new Set();
+  let prevIndex = -1;
+
+  for (const doc of docs) {
+    if (!doc || typeof doc.id !== "string" || doc.id.length === 0) {
+      continue;
+    }
+    if (usedInCycle.size >= paletteSize) {
+      usedInCycle.clear();
+    }
+
+    const baseIndex = hashDocumentId(doc.id) % paletteSize;
+    let chosenIndex = baseIndex;
+
+    if (usedInCycle.has(chosenIndex) || chosenIndex === prevIndex) {
+      for (let offset = 1; offset < paletteSize; offset += 1) {
+        const candidate = (baseIndex + offset) % paletteSize;
+        if (!usedInCycle.has(candidate) && candidate !== prevIndex) {
+          chosenIndex = candidate;
+          break;
+        }
+      }
+    }
+
+    usedInCycle.add(chosenIndex);
+    prevIndex = chosenIndex;
+    assignments.set(doc.id, HOME_CARD_COLORS[chosenIndex]);
+  }
+
+  return assignments;
 }

@@ -1,7 +1,7 @@
 /**
- * SYNC — IndexedDB Document Persistence Store
+ * WEAVER — IndexedDB Document Persistence Store
  *
- * Manages local browser persistence of Sync documents and their complete
+ * Manages local browser persistence of Weaver documents and their complete
  * RGA CRDT snapshots. Documents are identified by an immutable UUID `id` and
  * mapped explicitly to an independent collaboration `roomId`.
  */
@@ -40,7 +40,7 @@ export function generateDocumentId() {
 }
 
 /**
- * Generates a unique collaboration room identifier compatible with Sync's relay server.
+ * Generates a unique collaboration room identifier compatible with Weaver's relay server.
  * Separate from document `id` while preserving a stable 1:1 mapping on the document record.
  * @returns {string}
  */
@@ -62,7 +62,7 @@ export function normalizeDocumentTitle(rawTitle) {
 }
 
 /**
- * Validates a roomId against the Sync relay contract.
+ * Validates a roomId against the Weaver relay contract.
  * @param {any} roomId
  * @returns {boolean}
  */

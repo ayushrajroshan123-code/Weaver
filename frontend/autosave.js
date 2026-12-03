@@ -1,5 +1,5 @@
 /**
- * SYNC — Debounced Queued Document Autosave Controller
+ * WEAVER — Debounced Queued Document Autosave Controller
  *
  * Scoped strictly to a single document ID (`docId`). Batches rapid edits via
  * debounce, serializes asynchronous writes so queued edits during an active

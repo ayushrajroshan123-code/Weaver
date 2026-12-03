@@ -1,5 +1,5 @@
 /**
- * SYNC — Replication Layer: ReplicaSession
+ * WEAVER — Replication Layer: ReplicaSession
  *
  * Wraps an RGADocument instance to capture locally generated CRDT operations
  * as replication envelopes, dispatch them via a transport adapter, receive

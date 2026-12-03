@@ -1,4 +1,4 @@
-# SYNC — Core Specification: Replicated Growable Array (RGA)
+# WEAVER — Core Specification: Replicated Growable Array (RGA)
 
 **Status:** Approved Architecture (Phase 2 Scaffolding)  
 **Algorithm Variant:** Timestamped Insertion Tree (TI Tree) RGA  
@@ -11,7 +11,7 @@
 
 ## 1. Project Objective
 
-**Sync** is an educational, real-time collaborative plain-text editor implementing a sequence Conflict-free Replicated Data Type (CRDT) completely from scratch. 
+**Weaver** is an educational, real-time collaborative plain-text editor implementing a sequence Conflict-free Replicated Data Type (CRDT) completely from scratch. 
 
 The goal of this core is to deliver a mathematically verified, clean, dependency-free reference implementation of the **Replicated Growable Array (RGA)** that guarantees **Strong Eventual Consistency (SEC)** across distributed peers without central coordination.
 
@@ -19,7 +19,7 @@ The goal of this core is to deliver a mathematically verified, clean, dependency
 
 ## 2. Selected RGA Variant: Timestamped Insertion (TI) Tree
 
-While the original RGA algorithm (Roh et al. 2011) was formulated as an explicit doubly-linked list traversed via a linear rightward scan (`addRight`), Sync implements the **Timestamped Insertion (TI) Tree** formulation proven by Attiya et al. (PODC 2016, Section 4.1):
+While the original RGA algorithm (Roh et al. 2011) was formulated as an explicit doubly-linked list traversed via a linear rightward scan (`addRight`), Weaver implements the **Timestamped Insertion (TI) Tree** formulation proven by Attiya et al. (PODC 2016, Section 4.1):
 
 1. The document is modeled as an $N$-ary tree rooted at a virtual `ROOT` sentinel.
 2. Every character node is causally anchored to its left predecessor (`originId`).
@@ -237,7 +237,7 @@ Network delivers: Insert(Child, origin: Parent) BEFORE Insert(Parent)
 ## 10. Unicode Handling
 
 - JavaScript strings index by UTF-16 code units. Characters outside the Basic Multilingual Plane (such as emojis `😀` = `\uD83D\uDE00`) consist of surrogate pairs.
-- Sync represents each node as a **single Unicode code point** (using code-point iterators `for...of` or `Array.from(str)`).
+- Weaver represents each node as a **single Unicode code point** (using code-point iterators `for...of` or `Array.from(str)`).
 - This prevents splitting surrogate pairs and guarantees correct cursor offsets across multi-byte characters.
 
 ---

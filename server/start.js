@@ -1,5 +1,5 @@
 /**
- * SYNC — Durable WebSocket Collaboration Server Entrypoint
+ * WEAVER — Durable WebSocket Collaboration Server Entrypoint
  *
  * Starts the WebSocket collaboration server backed by durable room snapshot
  * persistence on disk. Configurable via HOST, PORT, SYNC_DATA_DIR,
@@ -21,21 +21,21 @@ try {
   server = createSyncWebSocketServer(config);
   const info = await server.start();
   console.log(
-    `Sync durable WebSocket server listening on ${info.url} (storage: ${config.storageDir}, requireOriginAllowlist: ${config.requireOriginAllowlist})`
+    `Weaver durable WebSocket server listening on ${info.url} (storage: ${config.storageDir}, requireOriginAllowlist: ${config.requireOriginAllowlist})`
   );
 } catch (err) {
   if (err && err.code === "EADDRINUSE") {
     console.error(
-      `Failed to start Sync WebSocket server: port ${config?.port} on ${config?.host} is already in use.`
+      `Failed to start Weaver WebSocket server: port ${config?.port} on ${config?.host} is already in use.`
     );
   } else {
-    console.error(`Failed to start Sync WebSocket server: ${err?.message || err}`);
+    console.error(`Failed to start Weaver WebSocket server: ${err?.message || err}`);
   }
   process.exit(1);
 }
 
 async function shutdown() {
-  console.log("\nShutting down Sync WebSocket server...");
+  console.log("\nShutting down Weaver WebSocket server...");
   await server.close();
   process.exit(0);
 }

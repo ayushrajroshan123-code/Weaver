@@ -2,13 +2,17 @@ import {
   createIcons,
   Command,
   FilePlus,
+  FileText,
   Search,
   Home,
+  Clock,
   Files,
+  Menu,
   Users,
   Settings,
   PanelLeftClose,
   PanelLeftOpen,
+  Activity,
   Wifi,
   RefreshCw,
   Pencil,
@@ -21,7 +25,8 @@ import { WebSocketTransportAdapter } from "../replication/ws-transport.js";
 import {
   applyTextDiff,
   adjustSelectionForRemoteUpdate,
-  countCodePoints
+  countCodePoints,
+  countWords
 } from "./text-diff.js";
 import {
   createDocumentStore,
@@ -38,6 +43,7 @@ import {
   buildRoomInviteUrl,
   parseInviteRoomFromUrl,
   copyTextToClipboard,
+  describeLocalSaveStatus,
   describeCollaborationStatus
 } from "./collaboration.js";
 import {
@@ -46,19 +52,31 @@ import {
   filterDocumentsByTitle,
   sortDocuments,
   getRecentDocuments,
-  validateExplicitRename
+  validateExplicitRename,
+  assignDocumentCardColors
 } from "./workspace.js";
+import {
+  isMacPlatform,
+  formatShortcutHint,
+  matchGlobalShortcut,
+  filterCommands,
+  stepSelectedIndex
+} from "./command-palette.js";
 
 const APP_ICONS = {
   Command,
   FilePlus,
+  FileText,
   Search,
   Home,
+  Clock,
   Files,
+  Menu,
   Users,
   Settings,
   PanelLeftClose,
   PanelLeftOpen,
+  Activity,
   Wifi,
   RefreshCw,
   Pencil,
@@ -124,28 +142,38 @@ function createLucidePlaceholder(iconName, className) {
 
 // Shell & Navigation Elements
 const sidebar = document.getElementById("sidebar");
+const sidebarBackdrop = document.getElementById("sidebar-backdrop");
 const sidebarToggleBtn = document.getElementById("sidebar-toggle-btn");
+const sidebarToggleLabel = document.getElementById("sidebar-toggle-label");
+const mobileMenuBtn = document.getElementById("mobile-menu-btn");
+const mobileDrawerCloseBtn = document.getElementById("mobile-drawer-close-btn");
 const navHomeBrandBtn = document.getElementById("nav-home-brand");
 const navHomeBtn = document.getElementById("nav-home-btn");
 const navDocumentsBtn = document.getElementById("nav-documents-btn");
 const sidebarNewDocBtn = document.getElementById("sidebar-new-doc-btn");
 const sidebarSearchBtn = document.getElementById("sidebar-search-btn");
+const sidebarRecentList = document.getElementById("sidebar-recent-list");
+const sidebarRecentEmpty = document.getElementById("sidebar-recent-empty");
 const homeNewDocBtn = document.getElementById("home-new-doc-btn");
+const homeEmptyNewDocBtn = document.getElementById("home-empty-new-doc-btn");
 const homeJoinRoomToggleBtn = document.getElementById("home-join-room-toggle-btn");
 const homeViewAllBtn = document.getElementById("home-view-all-btn");
 const homeView = document.getElementById("home-view");
 const documentsView = document.getElementById("documents-view");
 const editorView = document.getElementById("editor-view");
+const homeLoadingState = document.getElementById("home-loading-state");
 const homeDocList = document.getElementById("home-doc-list");
 const homeEmptyState = document.getElementById("home-empty-state");
 const homeErrorBanner = document.getElementById("home-error-banner");
 
 // Documents Library Elements
 const docsNewDocBtn = document.getElementById("docs-new-doc-btn");
+const docsEmptyNewDocBtn = document.getElementById("docs-empty-new-doc-btn");
 const docsSearchInput = document.getElementById("docs-search-input");
 const docsClearSearchBtn = document.getElementById("docs-clear-search-btn");
 const docsSortSelect = document.getElementById("docs-sort-select");
 const docsErrorBanner = document.getElementById("docs-error-banner");
+const docsTableShell = document.getElementById("docs-table-shell");
 const docsLibraryList = document.getElementById("docs-library-list");
 const docsEmptyState = document.getElementById("docs-empty-state");
 const docsNoResultsState = document.getElementById("docs-no-results-state");
@@ -201,6 +229,17 @@ const clipboardFeedback = document.getElementById("clipboard-feedback");
 const activeRoomLabel = document.getElementById("active-room-label");
 const activeSiteLabel = document.getElementById("active-site-label");
 const charCountValue = document.getElementById("char-count-value");
+const charCountUnit = document.getElementById("char-count-unit");
+const wordCountValue = document.getElementById("word-count-value");
+const wordCountUnit = document.getElementById("word-count-unit");
+const diagnosticsToggleBtn = document.getElementById("diagnostics-toggle-btn");
+const diagnosticsPopover = document.getElementById("diagnostics-popover");
+const diagnosticsCloseBtn = document.getElementById("diagnostics-close-btn");
+const diagSiteId = document.getElementById("diag-site-id");
+const diagCounter = document.getElementById("diag-counter");
+const diagOpsSent = document.getElementById("diag-ops-sent");
+const diagOpsReceived = document.getElementById("diag-ops-received");
+const diagPendingDeps = document.getElementById("diag-pending-deps");
 const saveStatusLabel = document.getElementById("save-status-label");
 const documentTitleInput = document.getElementById("document-title-input");
 const toolbarDocTitle = document.getElementById("toolbar-doc-title");
@@ -221,6 +260,17 @@ const deleteModalError = document.getElementById("delete-modal-error");
 const deleteModalCancelBtn = document.getElementById("delete-modal-cancel-btn");
 const deleteModalConfirmBtn = document.getElementById("delete-modal-confirm-btn");
 
+const commandPaletteModal = document.getElementById("command-palette-modal");
+const commandPaletteInput = document.getElementById("command-palette-input");
+const commandPaletteList = document.getElementById("command-palette-list");
+const commandPaletteEmpty = document.getElementById("command-palette-empty");
+const commandPaletteShortcutHint = document.getElementById("command-palette-shortcut-hint");
+
+const IS_MAC = isMacPlatform();
+if (commandPaletteShortcutHint) {
+  commandPaletteShortcutHint.textContent = formatShortcutHint("K", IS_MAC);
+}
+
 // Initial field defaults
 wsUrlInput.value = getDefaultWsUrl();
 siteIdInput.value = generateSiteId();
@@ -240,7 +290,9 @@ const documentStore = createDocumentStore({
 // Application State
 let currentView = "home";
 let sidebarCollapsed = false;
+let mobileDrawerOpen = false;
 let connectionPanelOpen = false;
+let diagnosticsPopoverOpen = false;
 let isCreatingDocument = false;
 let isJoiningRoom = false;
 let isMutatingAction = false;
@@ -250,10 +302,16 @@ let transitionSeq = 0;
 let librarySearchQuery = "";
 let librarySortMode = DEFAULT_SORT_MODE;
 let cachedDocuments = [];
+let hasLoadedWorkspaceOnce = false;
 
 // Modal Targets
 let pendingRenameDocId = null;
 let pendingDeleteDoc = null;
+let renameModalPreviousFocus = null;
+let deleteModalPreviousFocus = null;
+let paletteSelectedIndex = 0;
+let paletteFilteredCommands = [];
+let palettePreviousFocus = null;
 
 // Invite & Duplicate Join Prompt State
 let pendingInvite = parseInviteRoomFromUrl(window.location.search);
@@ -295,8 +353,245 @@ function setSidebarCollapsed(collapsed) {
   sidebar.classList.toggle("collapsed", collapsed);
   sidebarToggleBtn.setAttribute("aria-expanded", String(!collapsed));
   const label = collapsed ? "Expand sidebar" : "Collapse sidebar";
-  sidebarToggleBtn.title = label;
   sidebarToggleBtn.setAttribute("aria-label", label);
+  sidebarToggleBtn.dataset.tooltip = label;
+  sidebarToggleBtn.removeAttribute("title");
+  if (sidebarToggleLabel) {
+    sidebarToggleLabel.textContent = collapsed ? "Expand" : "Collapse";
+  }
+}
+
+function isMobileViewport() {
+  return window.innerWidth <= 768;
+}
+
+function setMobileDrawerOpen(open, { restoreFocus = false } = {}) {
+  const nextOpen = Boolean(open) && isMobileViewport();
+  mobileDrawerOpen = nextOpen;
+  sidebar.classList.toggle("mobile-open", nextOpen);
+  if (sidebarBackdrop) {
+    sidebarBackdrop.hidden = !nextOpen;
+  }
+  if (mobileMenuBtn) {
+    mobileMenuBtn.setAttribute("aria-expanded", String(nextOpen));
+  }
+  if (nextOpen) {
+    mobileDrawerCloseBtn?.focus();
+  } else if (restoreFocus) {
+    mobileMenuBtn?.focus();
+  }
+}
+
+function toggleSidebar() {
+  if (isMobileViewport()) {
+    setMobileDrawerOpen(!mobileDrawerOpen, { restoreFocus: mobileDrawerOpen });
+  } else {
+    setSidebarCollapsed(!sidebarCollapsed);
+  }
+}
+
+function getPaletteCommands() {
+  return [
+    {
+      id: "new-document",
+      label: "New document",
+      icon: "file-plus",
+      keywords: ["create", "blank", "write", "doc", "new"],
+      run: () => {
+        if (mobileDrawerOpen) {
+          setMobileDrawerOpen(false);
+        }
+        closeCommandPalette({ restoreFocus: false });
+        void createNewDocument();
+      }
+    },
+    {
+      id: "go-recent",
+      label: "Go to Recent",
+      icon: "clock",
+      keywords: ["home", "recent", "workspace", "cards"],
+      run: () => {
+        closeCommandPalette({ restoreFocus: false });
+        navigateTo("home");
+      }
+    },
+    {
+      id: "go-documents",
+      label: "Go to Documents",
+      icon: "files",
+      keywords: ["library", "all", "list", "files", "documents"],
+      run: () => {
+        closeCommandPalette({ restoreFocus: false });
+        navigateTo("documents");
+      }
+    },
+    {
+      id: "search-documents",
+      label: "Search documents",
+      icon: "search",
+      keywords: ["find", "filter", "library", "search"],
+      run: () => {
+        closeCommandPalette({ restoreFocus: false });
+        navigateTo("documents");
+        docsSearchInput.focus();
+      }
+    },
+    {
+      id: "toggle-sidebar",
+      label: "Toggle sidebar",
+      icon: sidebarCollapsed ? "panel-left-open" : "panel-left-close",
+      shortcut: formatShortcutHint("\\", IS_MAC),
+      keywords: ["collapse", "expand", "menu", "drawer", "navigation", "sidebar"],
+      run: () => {
+        closeCommandPalette({ restoreFocus: true });
+        toggleSidebar();
+      }
+    }
+  ];
+}
+
+function syncCommandPaletteSelection({ scrollIntoView = false } = {}) {
+  const buttons = commandPaletteList.querySelectorAll(".command-palette-item");
+  buttons.forEach((btn, idx) => {
+    const selected = idx === paletteSelectedIndex;
+    btn.classList.toggle("is-selected", selected);
+    btn.setAttribute("aria-selected", String(selected));
+    if (selected && scrollIntoView) {
+      btn.scrollIntoView({ block: "nearest" });
+    }
+  });
+
+  const activeCmd = paletteFilteredCommands[paletteSelectedIndex];
+  if (activeCmd) {
+    commandPaletteInput.setAttribute("aria-activedescendant", `cmd-opt-${activeCmd.id}`);
+  } else {
+    commandPaletteInput.removeAttribute("aria-activedescendant");
+  }
+}
+
+function renderCommandPalette() {
+  paletteFilteredCommands = filterCommands(getPaletteCommands(), commandPaletteInput.value);
+  if (paletteFilteredCommands.length === 0) {
+    paletteSelectedIndex = -1;
+  } else if (paletteSelectedIndex < 0 || paletteSelectedIndex >= paletteFilteredCommands.length) {
+    paletteSelectedIndex = 0;
+  }
+
+  commandPaletteList.innerHTML = "";
+  const isEmpty = paletteFilteredCommands.length === 0;
+  commandPaletteList.hidden = isEmpty;
+  commandPaletteEmpty.hidden = !isEmpty;
+
+  for (let i = 0; i < paletteFilteredCommands.length; i += 1) {
+    const cmd = paletteFilteredCommands[i];
+    const itemBtn = document.createElement("button");
+    itemBtn.type = "button";
+    itemBtn.id = `cmd-opt-${cmd.id}`;
+    itemBtn.className = "command-palette-item";
+    itemBtn.setAttribute("role", "option");
+    itemBtn.setAttribute("aria-selected", String(i === paletteSelectedIndex));
+    if (i === paletteSelectedIndex) {
+      itemBtn.classList.add("is-selected");
+    }
+
+    const leftSpan = document.createElement("span");
+    leftSpan.className = "command-palette-item-left";
+
+    const iconEl = document.createElement("i");
+    iconEl.dataset.lucide = cmd.icon;
+    iconEl.className = "icon icon-toolbar";
+
+    const labelSpan = document.createElement("span");
+    labelSpan.className = "command-palette-item-label";
+    labelSpan.textContent = cmd.label;
+
+    leftSpan.appendChild(iconEl);
+    leftSpan.appendChild(labelSpan);
+    itemBtn.appendChild(leftSpan);
+
+    if (cmd.shortcut) {
+      const kbdEl = document.createElement("kbd");
+      kbdEl.className = "command-palette-kbd";
+      kbdEl.textContent = cmd.shortcut;
+      itemBtn.appendChild(kbdEl);
+    }
+
+    itemBtn.addEventListener("mouseenter", () => {
+      if (paletteSelectedIndex !== i) {
+        paletteSelectedIndex = i;
+        syncCommandPaletteSelection();
+      }
+    });
+
+    itemBtn.addEventListener("click", () => {
+      cmd.run();
+    });
+
+    commandPaletteList.appendChild(itemBtn);
+  }
+
+  createIcons({ icons: APP_ICONS });
+  syncCommandPaletteSelection();
+}
+
+function openCommandPalette() {
+  if (!renameModal.hidden || !deleteModal.hidden) {
+    return;
+  }
+  if (diagnosticsPopoverOpen) {
+    setDiagnosticsPopoverOpen(false);
+  }
+  if (commandPaletteModal.hidden) {
+    palettePreviousFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+  }
+  commandPaletteInput.value = "";
+  paletteSelectedIndex = 0;
+  renderCommandPalette();
+  commandPaletteModal.hidden = false;
+  commandPaletteInput.focus();
+}
+
+function restoreFocusIfVisible(target) {
+  if (target && target.isConnected && !target.closest("[hidden]") && typeof target.focus === "function") {
+    target.focus();
+  }
+}
+
+function trapModalTabKey(modalEl, event) {
+  if (event.key !== "Tab" || !modalEl || modalEl.hidden) {
+    return;
+  }
+  const focusables = Array.from(
+    modalEl.querySelectorAll(
+      'button:not([disabled]):not([hidden]), input:not([disabled]):not([hidden]), select:not([disabled]):not([hidden]), textarea:not([disabled]):not([hidden]), a[href], [tabindex]:not([tabindex="-1"])'
+    )
+  ).filter((el) => el instanceof HTMLElement && !el.closest("[hidden]") && el.offsetParent !== null);
+
+  if (focusables.length === 0) {
+    event.preventDefault();
+    return;
+  }
+  const first = focusables[0];
+  const last = focusables[focusables.length - 1];
+  if (event.shiftKey) {
+    if (document.activeElement === first || !modalEl.contains(document.activeElement)) {
+      event.preventDefault();
+      last.focus();
+    }
+  } else if (document.activeElement === last || !modalEl.contains(document.activeElement)) {
+    event.preventDefault();
+    first.focus();
+  }
+}
+
+function closeCommandPalette({ restoreFocus = true } = {}) {
+  if (commandPaletteModal.hidden) return;
+  commandPaletteModal.hidden = true;
+  const target = palettePreviousFocus;
+  palettePreviousFocus = null;
+  if (restoreFocus) {
+    restoreFocusIfVisible(target);
+  }
 }
 
 function setConnectionPanelOpen(open) {
@@ -305,19 +600,50 @@ function setConnectionPanelOpen(open) {
   connectionToggleBtn.setAttribute("aria-expanded", String(open));
 }
 
-function setSaveStatus(state, message = "") {
-  const labels = {
-    saving: "Saving…",
-    saved: "Saved",
-    error: "Unable to save"
-  };
-  saveStatusLabel.className = `toolbar-meta save-status save-status-${state}`;
-  saveStatusLabel.textContent = labels[state] ?? "Saved";
-  if (message) {
-    saveStatusLabel.title = message;
-  } else {
-    saveStatusLabel.removeAttribute("title");
+function formatPendingDependencies(pending) {
+  if (!pending) return "0";
+  const operations = pending.operations ?? 0;
+  const deletions = pending.deletions ?? 0;
+  const total = operations + deletions;
+  if (total === 0) return "0";
+  return `${total} (${operations} ins, ${deletions} del)`;
+}
+
+function updateDiagnostics() {
+  if (!replica || !activeDoc) {
+    diagSiteId.textContent = "—";
+    diagCounter.textContent = "0";
+    diagOpsSent.textContent = "0";
+    diagOpsReceived.textContent = "0";
+    diagPendingDeps.textContent = "0";
+    return;
   }
+
+  const stats = replica.getExchangeStats();
+  const pending = replica.getPendingCount();
+  diagSiteId.textContent = replica.getSiteId();
+  diagCounter.textContent = String(replica.getCounter());
+  diagOpsSent.textContent = String(stats.sent);
+  diagOpsReceived.textContent = String(stats.received);
+  diagPendingDeps.textContent = formatPendingDependencies(pending);
+}
+
+function setDiagnosticsPopoverOpen(open, { restoreFocus = false } = {}) {
+  diagnosticsPopoverOpen = open;
+  diagnosticsPopover.hidden = !open;
+  diagnosticsToggleBtn.setAttribute("aria-expanded", String(open));
+  if (open) {
+    updateDiagnostics();
+  } else if (restoreFocus) {
+    diagnosticsToggleBtn.focus();
+  }
+}
+
+function setSaveStatus(state, message = "") {
+  const info = describeLocalSaveStatus({ state, detail: message });
+  saveStatusLabel.className = `toolbar-meta save-status save-status-${state}`;
+  saveStatusLabel.textContent = info.label;
+  saveStatusLabel.title = info.title;
 }
 
 function setWorkspaceError(message = "") {
@@ -369,6 +695,7 @@ function setCollabPhase(phase, { soloAtJoin = false, detail = "" } = {}) {
   });
   statusBadge.className = `status-badge status-${info.badgeState}`;
   statusBadge.textContent = info.badgeLabel;
+  statusBadge.title = info.explanation;
   panelConnectionState.textContent = info.connectionText;
   panelSyncState.textContent = info.syncText;
   statusMessage.textContent = info.explanation;
@@ -382,7 +709,12 @@ function setCollabPhase(phase, { soloAtJoin = false, detail = "" } = {}) {
 }
 
 function updateCharCount(text) {
-  charCountValue.textContent = String(countCodePoints(text));
+  const charCount = countCodePoints(text);
+  const wordCount = countWords(text);
+  charCountValue.textContent = String(charCount);
+  charCountUnit.textContent = charCount === 1 ? "character" : "characters";
+  wordCountValue.textContent = String(wordCount);
+  wordCountUnit.textContent = wordCount === 1 ? "word" : "words";
 }
 
 function setConnectionControlsState({ inputsDisabled, canConnect, canDisconnect, canEdit }) {
@@ -436,7 +768,7 @@ function renderInviteBanner(docs = []) {
   } else {
     homeInviteHeading.textContent = `Invite to room ${roomId}`;
     homeInviteDesc.textContent =
-      "Join this collaboration room to create a local document synced with active participants.";
+      "Join this collaboration room to create a local document and connect to the shared room.";
     homeInvitePrimaryBtn.textContent = "Join room";
     delete homeInvitePrimaryBtn.dataset.existingDocId;
     homeInviteSecondaryBtn.hidden = true;
@@ -444,6 +776,10 @@ function renderInviteBanner(docs = []) {
 }
 
 function createDocumentItemElement(doc) {
+  const title = doc.title || DEFAULT_DOCUMENT_TITLE;
+  const charCount = Number.isFinite(doc.charCount) ? doc.charCount : 0;
+  const charLabel = `${charCount} ${charCount === 1 ? "char" : "chars"}`;
+
   const item = document.createElement("div");
   item.className = "doc-item";
   if (activeDoc && activeDoc.id === doc.id) {
@@ -456,51 +792,58 @@ function createDocumentItemElement(doc) {
   openBtn.type = "button";
   openBtn.className = "doc-item-open";
   openBtn.dataset.action = "open";
+  openBtn.setAttribute("aria-label", `Open "${title}"`);
 
   const main = document.createElement("span");
   main.className = "doc-row-main";
-  main.appendChild(createLucidePlaceholder("files", "icon icon-sidebar"));
+  main.appendChild(createLucidePlaceholder("file-text", "icon icon-toolbar doc-row-icon"));
 
   const titleSpan = document.createElement("span");
   titleSpan.className = "doc-row-title";
-  titleSpan.textContent = doc.title || DEFAULT_DOCUMENT_TITLE;
+  titleSpan.textContent = title;
+  titleSpan.title = title;
   main.appendChild(titleSpan);
 
-  const metaSpan = document.createElement("span");
-  metaSpan.className = "doc-row-meta";
-  metaSpan.textContent = `${formatModifiedTime(doc.updatedAt)} · ${doc.charCount} chars`;
-  metaSpan.title = new Date(doc.updatedAt).toLocaleString();
+  const updatedSpan = document.createElement("span");
+  updatedSpan.className = "doc-row-updated";
+  updatedSpan.textContent = formatModifiedTime(doc.updatedAt);
+  updatedSpan.title = new Date(doc.updatedAt).toLocaleString();
+
+  const charsSpan = document.createElement("span");
+  charsSpan.className = "doc-row-chars";
+  charsSpan.textContent = charLabel;
 
   openBtn.appendChild(main);
-  openBtn.appendChild(metaSpan);
+  openBtn.appendChild(updatedSpan);
+  openBtn.appendChild(charsSpan);
 
   const actions = document.createElement("div");
   actions.className = "doc-item-actions";
   actions.setAttribute("role", "group");
-  actions.setAttribute("aria-label", `Actions for ${titleSpan.textContent}`);
+  actions.setAttribute("aria-label", `Actions for ${title}`);
 
   const renameBtn = document.createElement("button");
   renameBtn.type = "button";
   renameBtn.className = "icon-btn doc-action-btn";
   renameBtn.dataset.action = "rename";
-  renameBtn.title = `Rename "${titleSpan.textContent}"`;
-  renameBtn.setAttribute("aria-label", `Rename ${titleSpan.textContent}`);
+  renameBtn.title = `Rename "${title}"`;
+  renameBtn.setAttribute("aria-label", `Rename ${title}`);
   renameBtn.appendChild(createLucidePlaceholder("pencil", "icon icon-toolbar"));
 
   const dupBtn = document.createElement("button");
   dupBtn.type = "button";
   dupBtn.className = "icon-btn doc-action-btn";
   dupBtn.dataset.action = "duplicate";
-  dupBtn.title = `Duplicate "${titleSpan.textContent}"`;
-  dupBtn.setAttribute("aria-label", `Duplicate ${titleSpan.textContent}`);
+  dupBtn.title = `Duplicate "${title}"`;
+  dupBtn.setAttribute("aria-label", `Duplicate ${title}`);
   dupBtn.appendChild(createLucidePlaceholder("copy", "icon icon-toolbar"));
 
   const delBtn = document.createElement("button");
   delBtn.type = "button";
   delBtn.className = "icon-btn doc-action-btn doc-action-danger";
   delBtn.dataset.action = "delete";
-  delBtn.title = `Delete "${titleSpan.textContent}"`;
-  delBtn.setAttribute("aria-label", `Delete ${titleSpan.textContent}`);
+  delBtn.title = `Delete "${title}"`;
+  delBtn.setAttribute("aria-label", `Delete ${title}`);
   delBtn.appendChild(createLucidePlaceholder("trash-2", "icon icon-toolbar"));
 
   actions.appendChild(renameBtn);
@@ -520,13 +863,141 @@ function renderDocumentCollection(container, docs) {
   createIcons({ icons: APP_ICONS });
 }
 
-function renderHomeRecentDocuments(docs) {
+function renderSidebarRecentDocuments(docs = []) {
+  if (!sidebarRecentList || !sidebarRecentEmpty) return;
   const recent = getRecentDocuments(docs, DEFAULT_RECENT_LIMIT);
   const hasRecent = recent.length > 0;
+  sidebarRecentList.hidden = !hasRecent;
+  sidebarRecentEmpty.hidden = hasRecent;
+  sidebarRecentList.replaceChildren();
+
+  if (!hasRecent) {
+    return;
+  }
+
+  for (const doc of recent) {
+    const title = doc.title || DEFAULT_DOCUMENT_TITLE;
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "sidebar-item sidebar-recent-item";
+    btn.dataset.docId = doc.id;
+    btn.title = title;
+    btn.setAttribute("aria-label", title);
+
+    const isCurrent = Boolean(activeDoc && activeDoc.id === doc.id && currentView === "editor");
+    if (isCurrent) {
+      btn.classList.add("active");
+      btn.setAttribute("aria-current", "page");
+    }
+
+    btn.appendChild(createLucidePlaceholder("file-text", "icon icon-sidebar"));
+    const labelSpan = document.createElement("span");
+    labelSpan.className = "sidebar-label";
+    labelSpan.textContent = title;
+    btn.appendChild(labelSpan);
+
+    sidebarRecentList.appendChild(btn);
+  }
+  createIcons({ icons: APP_ICONS });
+}
+
+function createHomeDocumentCardElement(doc, cardColor = "blue") {
+  const title = doc.title || DEFAULT_DOCUMENT_TITLE;
+  const charCount = Number.isFinite(doc.charCount) ? doc.charCount : 0;
+  const charLabel = `${charCount} ${charCount === 1 ? "char" : "chars"}`;
+
+  const card = document.createElement("article");
+  card.className = "home-doc-card doc-item";
+  if (activeDoc && activeDoc.id === doc.id) {
+    card.classList.add("doc-row-current");
+  }
+  card.dataset.docId = doc.id;
+  card.dataset.roomId = doc.roomId;
+  card.dataset.cardColor = cardColor;
+
+  const topRow = document.createElement("div");
+  topRow.className = "home-card-top";
+
+  const iconWrap = document.createElement("span");
+  iconWrap.className = "home-card-icon";
+  iconWrap.setAttribute("aria-hidden", "true");
+  iconWrap.appendChild(createLucidePlaceholder("file-text", "icon icon-toolbar"));
+
+  const actions = document.createElement("div");
+  actions.className = "home-card-actions";
+  actions.setAttribute("role", "group");
+  actions.setAttribute("aria-label", `Actions for ${title}`);
+
+  const renameBtn = document.createElement("button");
+  renameBtn.type = "button";
+  renameBtn.className = "icon-btn doc-action-btn";
+  renameBtn.dataset.action = "rename";
+  renameBtn.title = `Rename "${title}"`;
+  renameBtn.setAttribute("aria-label", `Rename ${title}`);
+  renameBtn.appendChild(createLucidePlaceholder("pencil", "icon icon-toolbar"));
+
+  const dupBtn = document.createElement("button");
+  dupBtn.type = "button";
+  dupBtn.className = "icon-btn doc-action-btn";
+  dupBtn.dataset.action = "duplicate";
+  dupBtn.title = `Duplicate "${title}"`;
+  dupBtn.setAttribute("aria-label", `Duplicate ${title}`);
+  dupBtn.appendChild(createLucidePlaceholder("copy", "icon icon-toolbar"));
+
+  const delBtn = document.createElement("button");
+  delBtn.type = "button";
+  delBtn.className = "icon-btn doc-action-btn doc-action-danger";
+  delBtn.dataset.action = "delete";
+  delBtn.title = `Delete "${title}"`;
+  delBtn.setAttribute("aria-label", `Delete ${title}`);
+  delBtn.appendChild(createLucidePlaceholder("trash-2", "icon icon-toolbar"));
+
+  actions.appendChild(renameBtn);
+  actions.appendChild(dupBtn);
+  actions.appendChild(delBtn);
+
+  topRow.appendChild(iconWrap);
+  topRow.appendChild(actions);
+
+  const openBtn = document.createElement("button");
+  openBtn.type = "button";
+  openBtn.className = "home-card-open";
+  openBtn.dataset.action = "open";
+  openBtn.setAttribute("aria-label", `Open "${title}"`);
+
+  const titleEl = document.createElement("span");
+  titleEl.className = "home-card-title";
+  titleEl.textContent = title;
+  titleEl.title = title;
+
+  const metaEl = document.createElement("span");
+  metaEl.className = "home-card-meta";
+  metaEl.textContent = `${formatModifiedTime(doc.updatedAt)} · ${charLabel}`;
+  metaEl.title = new Date(doc.updatedAt).toLocaleString();
+
+  openBtn.appendChild(titleEl);
+  openBtn.appendChild(metaEl);
+
+  card.appendChild(topRow);
+  card.appendChild(openBtn);
+  return card;
+}
+
+function renderHomeRecentDocuments(docs) {
+  const recent = getRecentDocuments(docs, DEFAULT_RECENT_LIMIT);
+  const cardColors = assignDocumentCardColors(recent);
+  const hasRecent = recent.length > 0;
+  if (homeLoadingState) {
+    homeLoadingState.hidden = true;
+  }
   homeDocList.hidden = !hasRecent;
   homeEmptyState.hidden = hasRecent;
   homeViewAllBtn.hidden = docs.length === 0;
-  renderDocumentCollection(homeDocList, recent);
+  homeDocList.replaceChildren();
+  for (const doc of recent) {
+    homeDocList.appendChild(createHomeDocumentCardElement(doc, cardColors.get(doc.id)));
+  }
+  createIcons({ icons: APP_ICONS });
 }
 
 function renderDocumentsLibrary(docs) {
@@ -535,6 +1006,7 @@ function renderDocumentsLibrary(docs) {
   docsClearSearchBtn.hidden = librarySearchQuery.length === 0;
 
   if (!hasAnyDocs) {
+    if (docsTableShell) docsTableShell.hidden = true;
     docsLibraryList.hidden = true;
     docsNoResultsState.hidden = true;
     docsEmptyState.hidden = false;
@@ -547,6 +1019,7 @@ function renderDocumentsLibrary(docs) {
   const sorted = sortDocuments(filtered, librarySortMode);
 
   if (sorted.length === 0) {
+    if (docsTableShell) docsTableShell.hidden = true;
     docsLibraryList.hidden = true;
     docsLibraryList.replaceChildren();
     docsNoResultsState.hidden = false;
@@ -554,6 +1027,7 @@ function renderDocumentsLibrary(docs) {
   }
 
   docsNoResultsState.hidden = true;
+  if (docsTableShell) docsTableShell.hidden = false;
   docsLibraryList.hidden = false;
   renderDocumentCollection(docsLibraryList, sorted);
 }
@@ -629,19 +1103,34 @@ function syncUnloadProtection() {
 }
 
 async function refreshWorkspaceLists() {
+  if (!hasLoadedWorkspaceOnce && homeLoadingState) {
+    homeLoadingState.hidden = false;
+    homeDocList.hidden = true;
+    homeEmptyState.hidden = true;
+  }
   try {
     await ensureStartupRecovery();
     const docs = await documentStore.listDocuments();
+    hasLoadedWorkspaceOnce = true;
     cachedDocuments = docs;
     setWorkspaceError("");
+    renderSidebarRecentDocuments(docs);
     renderHomeRecentDocuments(docs);
     renderDocumentsLibrary(docs);
     renderInviteBanner(docs);
   } catch (err) {
+    hasLoadedWorkspaceOnce = true;
     cachedDocuments = [];
     setWorkspaceError(`Unable to load saved documents: ${err.message}`);
+    renderSidebarRecentDocuments([]);
+    if (homeLoadingState) {
+      homeLoadingState.hidden = true;
+    }
     homeDocList.hidden = true;
     homeEmptyState.hidden = false;
+    if (docsTableShell) {
+      docsTableShell.hidden = true;
+    }
     docsLibraryList.hidden = true;
     docsNoResultsState.hidden = true;
     docsEmptyState.hidden = false;
@@ -656,8 +1145,29 @@ function navigateTo(view) {
   editorView.hidden = view !== "editor";
 
   navHomeBtn.classList.toggle("active", view === "home");
+  if (view === "home") {
+    navHomeBtn.setAttribute("aria-current", "page");
+  } else {
+    navHomeBtn.removeAttribute("aria-current");
+  }
+
   navDocumentsBtn.classList.toggle("active", view === "documents");
+  if (view === "documents") {
+    navDocumentsBtn.setAttribute("aria-current", "page");
+  } else {
+    navDocumentsBtn.removeAttribute("aria-current");
+  }
+
   sidebarNewDocBtn.classList.remove("active");
+  renderSidebarRecentDocuments(cachedDocuments);
+
+  if (mobileDrawerOpen) {
+    setMobileDrawerOpen(false);
+  }
+
+  if (view !== "editor" && diagnosticsPopoverOpen) {
+    setDiagnosticsPopoverOpen(false);
+  }
 
   if (view === "home" || view === "documents") {
     if (activeAutosave && activeAutosave.hasPendingChanges()) {
@@ -702,9 +1212,7 @@ function createAutosaveForDocument(doc) {
         recoveryBuffer.clear(savedRecord.id);
       }
       syncUnloadProtection();
-      if (currentView === "home" || currentView === "documents") {
-        void refreshWorkspaceLists();
-      }
+      void refreshWorkspaceLists();
     }
   });
   return controller;
@@ -748,6 +1256,8 @@ function syncUiFromReplica({ persistIfChanged = false } = {}) {
       activeAutosave.markDirty({ content: true });
     }
   }
+
+  updateDiagnostics();
 }
 
 async function detachCurrentSession() {
@@ -852,9 +1362,12 @@ async function disposeActiveSessionWithoutSaving() {
   textarea.value = "";
   updateCharCount("");
   resizeEditorTextarea();
+  setDiagnosticsPopoverOpen(false);
+  updateDiagnostics();
   roomIdInput.value = "";
   activeRoomLabel.textContent = "—";
   activeSiteLabel.textContent = "—";
+  setSaveStatus("saved");
   setCollabPhase("disconnected");
   setConnectionControlsState({
     inputsDisabled: true,
@@ -984,6 +1497,7 @@ async function connect({ isManual = true, allowReplaceOnConflict = false } = {})
           canDisconnect: false,
           canEdit: true
         });
+        updateDiagnostics();
       }
     }
   });
@@ -1122,6 +1636,8 @@ function activateLoadedDocument(doc, { openConnectionPanel = false } = {}) {
   toolbarDocTitle.textContent = activeDoc.title;
   textarea.value = restoredText;
   updateCharCount(restoredText);
+  setDiagnosticsPopoverOpen(false);
+  updateDiagnostics();
   if (mainContent) {
     mainContent.scrollTop = 0;
   }
@@ -1138,7 +1654,7 @@ function activateLoadedDocument(doc, { openConnectionPanel = false } = {}) {
   setClipboardFeedback("");
   setSaveStatus("saved");
   syncUnloadProtection();
-  setCollabPhase("disconnected", { detail: "Connecting to collaboration room…" });
+  setCollabPhase("disconnected");
   setConnectionControlsState({
     inputsDisabled: false,
     canConnect: true,
@@ -1325,6 +1841,7 @@ async function handleJoinRoomRequest(rawRoomId, source) {
 function openRenameDialog(docId) {
   const doc = cachedDocuments.find((d) => d.id === docId) || (activeDoc?.id === docId ? activeDoc : null);
   if (!doc) return;
+  renameModalPreviousFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
   pendingRenameDocId = doc.id;
   renameModalError.textContent = "";
   renameModalInput.value = doc.title || DEFAULT_DOCUMENT_TITLE;
@@ -1333,10 +1850,15 @@ function openRenameDialog(docId) {
   renameModalInput.select();
 }
 
-function closeRenameDialog() {
+function closeRenameDialog({ restoreFocus = true } = {}) {
   pendingRenameDocId = null;
   renameModalError.textContent = "";
   renameModal.hidden = true;
+  const target = renameModalPreviousFocus;
+  renameModalPreviousFocus = null;
+  if (restoreFocus) {
+    restoreFocusIfVisible(target);
+  }
 }
 
 async function submitRenameDialog() {
@@ -1392,6 +1914,7 @@ async function handleDuplicateDocument(docId) {
 function openDeleteDialog(docId) {
   const doc = cachedDocuments.find((d) => d.id === docId) || (activeDoc?.id === docId ? activeDoc : null);
   if (!doc) return;
+  deleteModalPreviousFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
   pendingDeleteDoc = { id: doc.id, title: doc.title || DEFAULT_DOCUMENT_TITLE };
   deleteModalError.textContent = "";
   deleteModalDesc.textContent =
@@ -1401,10 +1924,15 @@ function openDeleteDialog(docId) {
   deleteModalCancelBtn.focus();
 }
 
-function closeDeleteDialog() {
+function closeDeleteDialog({ restoreFocus = true } = {}) {
   pendingDeleteDoc = null;
   deleteModalError.textContent = "";
   deleteModal.hidden = true;
+  const target = deleteModalPreviousFocus;
+  deleteModalPreviousFocus = null;
+  if (restoreFocus) {
+    restoreFocusIfVisible(target);
+  }
 }
 
 async function confirmDeleteDialog() {
@@ -1454,14 +1982,21 @@ function handleDocumentListClick(event) {
   }
 }
 
-// Responsive initial sidebar state for narrower viewports
-if (window.innerWidth <= 768) {
-  setSidebarCollapsed(true);
-}
-
 // Event Listeners
 sidebarToggleBtn.addEventListener("click", () => {
   setSidebarCollapsed(!sidebarCollapsed);
+});
+
+mobileMenuBtn?.addEventListener("click", () => {
+  setMobileDrawerOpen(true);
+});
+
+mobileDrawerCloseBtn?.addEventListener("click", () => {
+  setMobileDrawerOpen(false, { restoreFocus: true });
+});
+
+sidebarBackdrop?.addEventListener("click", () => {
+  setMobileDrawerOpen(false);
 });
 
 navHomeBrandBtn.addEventListener("click", () => {
@@ -1486,14 +2021,36 @@ sidebarSearchBtn.addEventListener("click", () => {
 });
 
 sidebarNewDocBtn.addEventListener("click", () => {
+  if (mobileDrawerOpen) {
+    setMobileDrawerOpen(false);
+  }
   void createNewDocument();
+});
+
+sidebarRecentList?.addEventListener("click", (event) => {
+  const target = event.target instanceof Element ? event.target : null;
+  const item = target?.closest("[data-doc-id]");
+  const docId = item?.dataset?.docId;
+  if (!docId) return;
+  if (mobileDrawerOpen) {
+    setMobileDrawerOpen(false);
+  }
+  void openDocumentById(docId);
 });
 
 homeNewDocBtn.addEventListener("click", () => {
   void createNewDocument();
 });
 
+homeEmptyNewDocBtn?.addEventListener("click", () => {
+  void createNewDocument();
+});
+
 docsNewDocBtn.addEventListener("click", () => {
+  void createNewDocument();
+});
+
+docsEmptyNewDocBtn?.addEventListener("click", () => {
   void createNewDocument();
 });
 
@@ -1600,10 +2157,108 @@ deleteModal.addEventListener("click", (event) => {
 });
 
 window.addEventListener("keydown", (event) => {
-  if (event.key === "Escape") {
-    if (!renameModal.hidden) closeRenameDialog();
-    if (!deleteModal.hidden) closeDeleteDialog();
+  if (event.key === "Tab") {
+    if (!renameModal.hidden) {
+      trapModalTabKey(renameModal, event);
+      return;
+    }
+    if (!deleteModal.hidden) {
+      trapModalTabKey(deleteModal, event);
+      return;
+    }
   }
+
+  const modalBlocked = !renameModal.hidden || !deleteModal.hidden;
+  if (!modalBlocked) {
+    const shortcut = matchGlobalShortcut(event, IS_MAC);
+    if (shortcut === "open-command-palette") {
+      event.preventDefault();
+      if (commandPaletteModal.hidden) {
+        openCommandPalette();
+      } else {
+        closeCommandPalette({ restoreFocus: true });
+      }
+      return;
+    }
+    if (shortcut === "toggle-sidebar") {
+      event.preventDefault();
+      if (!commandPaletteModal.hidden) {
+        closeCommandPalette({ restoreFocus: true });
+      }
+      toggleSidebar();
+      return;
+    }
+  }
+
+  if (event.key === "Escape") {
+    if (!renameModal.hidden) {
+      closeRenameDialog();
+    } else if (!deleteModal.hidden) {
+      closeDeleteDialog();
+    } else if (!commandPaletteModal.hidden) {
+      event.preventDefault();
+      closeCommandPalette({ restoreFocus: true });
+    } else if (diagnosticsPopoverOpen) {
+      setDiagnosticsPopoverOpen(false, { restoreFocus: true });
+    } else if (mobileDrawerOpen) {
+      setMobileDrawerOpen(false, { restoreFocus: true });
+    }
+  }
+});
+
+commandPaletteModal.addEventListener("click", (event) => {
+  if (event.target === commandPaletteModal) {
+    closeCommandPalette({ restoreFocus: true });
+  }
+});
+
+commandPaletteInput.addEventListener("input", () => {
+  paletteSelectedIndex = 0;
+  renderCommandPalette();
+});
+
+commandPaletteInput.addEventListener("keydown", (event) => {
+  if (event.isComposing) return;
+  if (event.key === "ArrowDown") {
+    event.preventDefault();
+    paletteSelectedIndex = stepSelectedIndex(
+      paletteSelectedIndex,
+      1,
+      paletteFilteredCommands.length
+    );
+    syncCommandPaletteSelection({ scrollIntoView: true });
+  } else if (event.key === "ArrowUp") {
+    event.preventDefault();
+    paletteSelectedIndex = stepSelectedIndex(
+      paletteSelectedIndex,
+      -1,
+      paletteFilteredCommands.length
+    );
+    syncCommandPaletteSelection({ scrollIntoView: true });
+  } else if (event.key === "Enter") {
+    const selected = paletteFilteredCommands[paletteSelectedIndex];
+    if (selected) {
+      event.preventDefault();
+      selected.run();
+    }
+  }
+});
+
+diagnosticsToggleBtn.addEventListener("click", (event) => {
+  event.stopPropagation();
+  setDiagnosticsPopoverOpen(!diagnosticsPopoverOpen);
+});
+
+diagnosticsCloseBtn.addEventListener("click", () => {
+  setDiagnosticsPopoverOpen(false, { restoreFocus: true });
+});
+
+document.addEventListener("click", (event) => {
+  if (!diagnosticsPopoverOpen) return;
+  if (diagnosticsPopover.contains(event.target) || diagnosticsToggleBtn.contains(event.target)) {
+    return;
+  }
+  setDiagnosticsPopoverOpen(false);
 });
 
 connectionToggleBtn.addEventListener("click", () => {
@@ -1746,6 +2401,7 @@ function handleLocalTextareaEdit() {
     const changed = applyTextDiff(replica, lastSyncedText, nextText);
     lastSyncedText = replica.getText();
     updateCharCount(lastSyncedText);
+    updateDiagnostics();
     if (changed) {
       persistedSignature = computeReplicaSignature(replica);
       activeAutosave?.markDirty({ content: true });
@@ -1770,6 +2426,9 @@ textarea.addEventListener("input", (event) => {
 });
 
 window.addEventListener("resize", () => {
+  if (mobileDrawerOpen && !isMobileViewport()) {
+    setMobileDrawerOpen(false);
+  }
   if (currentView === "editor") {
     resizeEditorTextarea();
   }

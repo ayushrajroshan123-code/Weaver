@@ -10,6 +10,7 @@ import {
   buildRoomInviteUrl,
   parseInviteRoomFromUrl,
   copyTextToClipboard,
+  describeLocalSaveStatus,
   describeCollaborationStatus
 } from "../frontend/collaboration.js";
 
@@ -75,19 +76,37 @@ describe("Collaboration Experience: State Model & Protocol Transitions", () => {
     }
   });
 
-  test("2. describeCollaborationStatus provides honest readouts without fabricating presence", () => {
+  test("2. describeCollaborationStatus and describeLocalSaveStatus provide honest readouts without fabricating sync or acks", () => {
     const connectedOnly = describeCollaborationStatus({ phase: "connected", roomId: "r1" });
     assert.strictEqual(connectedOnly.badgeLabel, "Connected");
     assert.strictEqual(connectedOnly.syncText, "Joining room…");
 
-    const soloSynced = describeCollaborationStatus({
+    const synchronizing = describeCollaborationStatus({ phase: "synchronizing", roomId: "r1" });
+    assert.strictEqual(synchronizing.badgeState, "synchronizing");
+    assert.strictEqual(synchronizing.badgeLabel, "Synchronizing");
+
+    const soloJoined = describeCollaborationStatus({
       phase: "synchronized",
       roomId: "r1",
       siteId: "s1",
       soloAtJoin: true
     });
-    assert.strictEqual(soloSynced.badgeLabel, "Synchronized");
-    assert.ok(soloSynced.explanation.includes("No other active peer"));
+    assert.strictEqual(soloJoined.badgeState, "connected");
+    assert.strictEqual(soloJoined.badgeLabel, "Connected");
+    assert.strictEqual(soloJoined.connectionText, "Connected");
+    assert.ok(!/synchronized|synced/i.test(soloJoined.syncText));
+    assert.ok(soloJoined.explanation.includes("No other active peer"));
+
+    const liveJoined = describeCollaborationStatus({
+      phase: "synchronized",
+      roomId: "r1",
+      siteId: "s1",
+      soloAtJoin: false
+    });
+    assert.strictEqual(liveJoined.badgeState, "connected");
+    assert.strictEqual(liveJoined.badgeLabel, "Connected");
+    assert.ok(!/synchronized|synced/i.test(liveJoined.syncText));
+    assert.ok(liveJoined.explanation.includes("acknowledgements are not tracked"));
 
     const conflict = describeCollaborationStatus({ phase: "conflict", roomId: "r1" });
     assert.strictEqual(conflict.badgeLabel, "Offline conflict");
@@ -96,6 +115,21 @@ describe("Collaboration Experience: State Model & Protocol Transitions", () => {
     const err = describeCollaborationStatus({ phase: "error" });
     assert.strictEqual(err.badgeLabel, "Connection error");
     assert.strictEqual(err.connectionText, "Connection error");
+    assert.ok(!/synchronized|synced/i.test(err.syncText));
+
+    const saving = describeLocalSaveStatus({ state: "saving" });
+    assert.strictEqual(saving.label, "Saving…");
+    assert.strictEqual(saving.isError, false);
+
+    const saved = describeLocalSaveStatus({ state: "saved" });
+    assert.strictEqual(saved.label, "Saved to browser");
+    assert.ok(saved.title.includes("browser"));
+    assert.strictEqual(saved.isError, false);
+
+    const saveErr = describeLocalSaveStatus({ state: "error", detail: "QuotaExceededError" });
+    assert.strictEqual(saveErr.label, "Save error");
+    assert.ok(saveErr.title.includes("QuotaExceededError"));
+    assert.strictEqual(saveErr.isError, true);
   });
 });
 

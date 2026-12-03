@@ -5,11 +5,13 @@ import { createDocumentStore } from "../frontend/document-store.js";
 import { DocumentAutosaveController } from "../frontend/autosave.js";
 import {
   SORT_MODES,
+  HOME_CARD_COLORS,
   filterDocumentsByTitle,
   sortDocuments,
   getRecentDocuments,
   validateExplicitRename,
-  buildDuplicateTitle
+  buildDuplicateTitle,
+  assignDocumentCardColors
 } from "../frontend/workspace.js";
 
 function createMockIndexedDBWithDelete({ failOnDelete = false, delayPutMs = 0 } = {}) {
@@ -369,5 +371,34 @@ describe("Workspace Actions: Rename, Duplicate & Delete", () => {
     await assert.rejects(() => failStore.deleteDocument(victim.id), (err) => err.code === "STORAGE_ERROR");
     assert.ok(await failStore.getDocument(victim.id));
     failStore.close();
+  });
+
+  test("6. assignDocumentCardColors assigns stable distinct pastel colours and distinguishes duplicates", async () => {
+    const idb = createMockIndexedDBWithDelete();
+    const store = createDocumentStore({ indexedDB: idb });
+
+    const created = [];
+    for (let i = 1; i <= 4; i += 1) {
+      created.push(await store.createDocument({ title: `Doc ${i}` }));
+    }
+    const dup = await store.duplicateDocument(created[0].id);
+
+    const recent = getRecentDocuments(await store.listDocuments(), 5);
+    assert.strictEqual(recent.length, 5);
+
+    const firstPass = assignDocumentCardColors(recent);
+    const secondPass = assignDocumentCardColors(recent);
+
+    // Identical across rerenders / reloads and strictly constrained to the 6-colour pastel palette
+    assert.deepStrictEqual(Array.from(firstPass.entries()), Array.from(secondPass.entries()));
+    for (const color of firstPass.values()) {
+      assert.ok(HOME_CARD_COLORS.includes(color));
+    }
+
+    // All 5 visible cards receive distinct colours (no neighbouring collisions), and duplicate differs from source
+    assert.strictEqual(new Set(firstPass.values()).size, 5);
+    assert.notStrictEqual(firstPass.get(dup.id), firstPass.get(created[0].id));
+
+    store.close();
   });
 });

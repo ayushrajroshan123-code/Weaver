@@ -1,5 +1,5 @@
 /**
- * SYNC — Collaboration Experience Helpers
+ * WEAVER — Collaboration Experience Helpers
  *
  * Pure protocol-accurate connection/sync state descriptors, snapshot divergence
  * compatibility checking (preventing silent offline data loss), room-joining
@@ -306,7 +306,47 @@ export async function copyTextToClipboard(text, clipboard = globalThis.navigator
 }
 
 /**
- * Maps protocol state into honest UI connection & synchronization readouts.
+ * Maps IndexedDB local autosave state into honest browser-persistence labels.
+ * Kept strictly independent from WebSocket collaboration state.
+ * @param {{
+ *   state: "saving" | "saved" | "error",
+ *   detail?: string
+ * }} params
+ * @returns {{
+ *   label: string,
+ *   title: string,
+ *   isError: boolean
+ * }}
+ */
+export function describeLocalSaveStatus({ state, detail = "" } = {}) {
+  switch (state) {
+    case "saving":
+      return {
+        label: "Saving…",
+        title: detail || "Saving changes locally to this browser…",
+        isError: false
+      };
+    case "error":
+      return {
+        label: "Save error",
+        title: detail
+          ? `Local save error: ${detail}`
+          : "Unable to save changes locally in this browser.",
+        isError: true
+      };
+    case "saved":
+    default:
+      return {
+        label: "Saved to browser",
+        title: detail || "Saved locally in this browser (IndexedDB); does not confirm server delivery.",
+        isError: false
+      };
+  }
+}
+
+/**
+ * Maps protocol state into honest UI connection & room-session readouts.
+ * Does not claim continuous per-edit synchronization or durable server acks.
  * @param {{
  *   phase: "disconnected" | "connecting" | "connected" | "synchronizing" | "synchronized" | "error" | "conflict",
  *   roomId?: string,
@@ -336,7 +376,7 @@ export function describeCollaborationStatus({
         badgeState: "connecting",
         badgeLabel: "Connecting",
         connectionText: "Connecting",
-        syncText: "Waiting for connection",
+        syncText: "Opening connection…",
         explanation: detail || "Opening WebSocket connection to collaboration server…",
         isError: false
       };
@@ -346,7 +386,7 @@ export function describeCollaborationStatus({
         badgeLabel: "Connected",
         connectionText: "Connected",
         syncText: "Joining room…",
-        explanation: detail || `WebSocket open; joining room "${roomId}" and awaiting sync status…`,
+        explanation: detail || `WebSocket open; joining room "${roomId}"…`,
         isError: false
       };
     case "synchronizing":
@@ -356,20 +396,20 @@ export function describeCollaborationStatus({
         connectionText: "Connected",
         syncText: "Synchronizing snapshot…",
         explanation:
-          detail || `Connected to room "${roomId}"; downloading document state from an active peer…`,
+          detail || `Connected to room "${roomId}"; downloading initial document snapshot from an active peer…`,
         isError: false
       };
     case "synchronized":
       return {
-        badgeState: "synchronized",
-        badgeLabel: "Synchronized",
+        badgeState: "connected",
+        badgeLabel: "Connected",
         connectionText: "Connected",
-        syncText: "Synchronized",
+        syncText: soloAtJoin ? "Joined room (no other active peers)" : "Room joined (live relay)",
         explanation:
           detail ||
           (soloAtJoin
-            ? `Joined "${roomId}" as "${siteId}". No other active peer was present at join (empty/relay room); local state is ready to share.`
-            : `Synchronized in "${roomId}" as "${siteId}". Live edits exchange in real time.`),
+            ? `Connected to "${roomId}" as "${siteId}". No other active peer was present at join; local edits save in this browser.`
+            : `Connected to "${roomId}" as "${siteId}". Initial join complete; live edits relay while connected (operation acknowledgements are not tracked).`),
         isError: false
       };
     case "conflict":
@@ -388,9 +428,9 @@ export function describeCollaborationStatus({
         badgeState: "error",
         badgeLabel: "Connection error",
         connectionText: "Connection error",
-        syncText: "Not synchronized (local edits save)",
+        syncText: "Offline (local edits save to browser)",
         explanation:
-          detail || "Collaboration server unreachable. You can continue editing locally and reconnect later.",
+          detail || "Collaboration server unreachable. Changes continue saving to this browser and you can reconnect later.",
         isError: true
       };
     case "disconnected":
@@ -399,9 +439,9 @@ export function describeCollaborationStatus({
         badgeState: "disconnected",
         badgeLabel: "Disconnected",
         connectionText: "Disconnected",
-        syncText: "Offline (local edits save)",
+        syncText: "Offline (local edits save to browser)",
         explanation:
-          detail || "Disconnected from collaboration. Changes continue saving locally in this browser.",
+          detail || "Disconnected from collaboration. Changes continue saving only to this browser.",
         isError: false
       };
   }

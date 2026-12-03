@@ -1,5 +1,5 @@
 /**
- * SYNC — Room-Based WebSocket Collaboration Server (with Optional Durable Room Persistence)
+ * WEAVER — Room-Based WebSocket Collaboration Server (with Optional Durable Room Persistence)
  *
  * Manages room membership, relays CRDT operations, coordinates late-join
  * synchronization, and—when configured with a durable room store—persists

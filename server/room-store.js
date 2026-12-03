@@ -1,5 +1,5 @@
 /**
- * SYNC — Durable Server-Side Room Storage
+ * WEAVER — Durable Server-Side Room Storage
  *
  * Persists per-room RGADocument v1 structural snapshots atomically on disk.
  * Uses SHA-256 hashed filenames (preventing path traversal and Windows

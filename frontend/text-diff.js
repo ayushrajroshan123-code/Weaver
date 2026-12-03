@@ -1,5 +1,5 @@
 /**
- * SYNC — Code-Point-Aware Text Diff & Cursor Helpers
+ * WEAVER — Code-Point-Aware Text Diff & Cursor Helpers
  *
  * Computes minimal single-range edits between two plain-text states using
  * Unicode code points so surrogate pairs (e.g. emojis) are never split, and
@@ -121,4 +121,17 @@ export function adjustSelectionForRemoteUpdate(prevText, nextText, selectionStar
  */
 export function countCodePoints(text) {
   return Array.from(text).length;
+}
+
+/**
+ * Returns the whitespace-delimited word count of a string.
+ * @param {string} text
+ * @returns {number}
+ */
+export function countWords(text) {
+  const trimmed = text.trim();
+  if (trimmed.length === 0) {
+    return 0;
+  }
+  return trimmed.split(/\s+/).length;
 }

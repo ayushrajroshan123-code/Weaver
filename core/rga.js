@@ -1,5 +1,5 @@
 /**
- * SYNC — Replicated Growable Array (RGA) Core
+ * WEAVER — Replicated Growable Array (RGA) Core
  *
  * Variant: Timestamped Insertion Tree (TI Tree)
  * Formal References:

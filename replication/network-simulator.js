@@ -1,5 +1,5 @@
 /**
- * SYNC — Replication Layer: Deterministic In-Memory Network Simulator
+ * WEAVER — Replication Layer: Deterministic In-Memory Network Simulator
  *
  * Queues replication envelopes sent by registered ReplicaSession instances
  * and delivers them strictly on explicit caller schedule (FIFO, reverse,

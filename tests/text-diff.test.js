@@ -5,7 +5,8 @@ import {
   diffCodePoints,
   applyTextDiff,
   adjustSelectionForRemoteUpdate,
-  countCodePoints
+  countCodePoints,
+  countWords
 } from "../frontend/text-diff.js";
 
 describe("Frontend Text Diff & Cursor Integration", () => {
@@ -106,5 +107,13 @@ describe("Frontend Text Diff & Cursor Integration", () => {
     // Remote emoji insert before cursor: "B" -> "😀B" (+2 UTF-16 units)
     const afterEmoji = adjustSelectionForRemoteUpdate("B", "😀B", 1, 1);
     assert.deepStrictEqual(afterEmoji, { selectionStart: 3, selectionEnd: 3 });
+  });
+
+  test("9. counts words accurately across whitespace, newlines, and empty input", () => {
+    assert.strictEqual(countWords(""), 0);
+    assert.strictEqual(countWords("   \n\t  "), 0);
+    assert.strictEqual(countWords("Hello"), 1);
+    assert.strictEqual(countWords("Hello,   Sync\nworld!"), 3);
+    assert.strictEqual(countWords("🚀 Launch ready"), 3);
   });
 });
