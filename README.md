@@ -1,13 +1,9 @@
 # Weaver
 
-### A collaborative plain-text editor powered by a from-scratch RGA CRDT.
+Weaver is an experimental collaborative editor built to explore real-time synchronization and distributed systems.
 
-Weaver is an experimental collaborative editor built to explore the engineering behind real-time synchronization and distributed systems.
-
-At its core is a hand-written Replicated Growable Array (RGA) Conflict-free Replicated Data Type (CRDT), implemented from scratch without relying on libraries such as Yjs or Automerge.
-
-The project explores deterministic operation ordering, concurrent edits, replica synchronization, dependency handling, and durable document persistence.
-
+At its core is a **Replicated Growable Array (RGA) CRDT implemented from scratch**, without relying on libraries like Yjs or Automerge.
+It explores deterministic operation ordering, concurrent edits, replica synchronization, and persistent document recovery across browser sessions and server restarts.
 ---
 
 ## Engineering Overview: RGA CRDT
