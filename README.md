@@ -1,6 +1,8 @@
 # Weaver
 
-**An experimental real-time collaborative plain-text editor powered by a from-scratch RGA CRDT — no Yjs, no Automerge.**
+**An experimental real-time collaborative plain-text editor built to explore real-time synchronization and distributed systems.**
+
+At its core is a **Replicated Growable Array (RGA) CRDT implemented from scratch** — no Yjs, no Automerge. It explores deterministic operation ordering, concurrent edits, batched replication, and document recovery across browser sessions and optional server persistence.
 
 ---
 
