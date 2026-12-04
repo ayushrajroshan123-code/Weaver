@@ -7,6 +7,55 @@
  * incoming operation envelopes directly to `ReplicaSession.receive()`.
  */
 
+import {
+  DEFAULT_MAX_BATCH_OPS,
+  DEFAULT_MAX_BATCH_BYTES,
+  DEFAULT_MAX_IN_FLIGHT_BATCHES
+} from "./replica.js";
+
+const DEFAULT_MAX_BUFFERED_BYTES = 262144;
+const BACKPRESSURE_POLL_MS = 15;
+
+function areSnapshotsIdentical(localSnap, remoteSnap) {
+  if (!localSnap || !remoteSnap) return false;
+  if (localSnap.counter !== remoteSnap.counter) return false;
+  const localNodes = Array.isArray(localSnap.nodes) ? localSnap.nodes : [];
+  const remoteNodes = Array.isArray(remoteSnap.nodes) ? remoteSnap.nodes : [];
+  if (localNodes.length !== remoteNodes.length) return false;
+  const localDels = Array.isArray(localSnap.pendingDeletions) ? localSnap.pendingDeletions : [];
+  const remoteDels = Array.isArray(remoteSnap.pendingDeletions) ? remoteSnap.pendingDeletions : [];
+  if (localDels.length !== remoteDels.length) return false;
+  const localOps = Array.isArray(localSnap.pendingOperations) ? localSnap.pendingOperations : [];
+  const remoteOps = Array.isArray(remoteSnap.pendingOperations) ? remoteSnap.pendingOperations : [];
+  if (localOps.length !== remoteOps.length) return false;
+
+  const remoteByKey = new Map();
+  for (const rn of remoteNodes) {
+    remoteByKey.set(`${rn.id.counter}:${rn.id.siteId}`, rn);
+  }
+  for (const ln of localNodes) {
+    const rn = remoteByKey.get(`${ln.id.counter}:${ln.id.siteId}`);
+    if (!rn || rn.originId !== ln.originId || rn.value !== ln.value || Boolean(rn.deleted) !== Boolean(ln.deleted)) {
+      return false;
+    }
+  }
+  const remoteDelSet = new Set(remoteDels);
+  for (const d of localDels) {
+    if (!remoteDelSet.has(d)) return false;
+  }
+  const remoteOpByKey = new Map();
+  for (const op of remoteOps) {
+    remoteOpByKey.set(`${op.id.counter}:${op.id.siteId}`, op);
+  }
+  for (const op of localOps) {
+    const rop = remoteOpByKey.get(`${op.id.counter}:${op.id.siteId}`);
+    if (!rop || rop.originId !== op.originId || rop.value !== op.value) {
+      return false;
+    }
+  }
+  return true;
+}
+
 export class WebSocketTransportAdapter {
   /**
    * @param {{
@@ -50,6 +99,23 @@ export class WebSocketTransportAdapter {
     this.url = options.url;
     this.roomId = options.roomId;
     this.siteId = resolvedSiteId;
+    this.requiresAck = true;
+    this.maxBatchOps =
+      typeof options.maxBatchOps === "number" && options.maxBatchOps > 0
+        ? options.maxBatchOps
+        : DEFAULT_MAX_BATCH_OPS;
+    this.maxBatchBytes =
+      typeof options.maxBatchBytes === "number" && options.maxBatchBytes > 0
+        ? options.maxBatchBytes
+        : DEFAULT_MAX_BATCH_BYTES;
+    this.maxInFlightBatches =
+      typeof options.maxInFlightBatches === "number" && options.maxInFlightBatches > 0
+        ? options.maxInFlightBatches
+        : DEFAULT_MAX_IN_FLIGHT_BATCHES;
+    this._maxBufferedBytes =
+      typeof options.maxBufferedBytes === "number" && options.maxBufferedBytes > 0
+        ? options.maxBufferedBytes
+        : DEFAULT_MAX_BUFFERED_BYTES;
 
     this._WebSocketImpl = WebSocketImpl;
     this._onRemoteOperation = typeof options.onRemoteOperation === "function" ? options.onRemoteOperation : null;
@@ -57,6 +123,10 @@ export class WebSocketTransportAdapter {
     this._onSyncStateChange = typeof options.onSyncStateChange === "function" ? options.onSyncStateChange : null;
     this._checkSyncCompatibility =
       typeof options.checkSyncCompatibility === "function" ? options.checkSyncCompatibility : null;
+    this._reconcileOnSync =
+      options.reconcileOnSync !== undefined
+        ? Boolean(options.reconcileOnSync)
+        : this._checkSyncCompatibility === null;
     this._seedRoomOnSoloJoin = options.seedRoomOnSoloJoin === true;
     this._replaceReplicaForSync =
       typeof options.replaceReplicaForSync === "function" ? options.replaceReplicaForSync : null;
@@ -72,6 +142,7 @@ export class WebSocketTransportAdapter {
     this._pendingSyncId = null;
     this._joinedMsg = null;
     this._syncOpBuffer = [];
+    this._backpressureTimer = null;
 
     if (options.replica !== undefined && options.replica !== null) {
       this.attachReplica(options.replica);
@@ -226,6 +297,7 @@ export class WebSocketTransportAdapter {
             });
             settled = true;
             resolve(msg);
+            this._replica?.flushOutbound?.();
           }
           return;
         }
@@ -241,6 +313,7 @@ export class WebSocketTransportAdapter {
           });
           settled = true;
           resolve(this._joinedMsg);
+          this._replica?.flushOutbound?.();
           return;
         }
 
@@ -290,19 +363,26 @@ export class WebSocketTransportAdapter {
               (typeof this._replica.exportSnapshot === "function" &&
                 this._replica.exportSnapshot().nodes.length > 0);
 
+            const unacknowledgedOps =
+              typeof this._replica.getUnacknowledgedOutbound === "function"
+                ? this._replica.getUnacknowledgedOutbound()
+                : [];
+
+            let compatResult = null;
             if (isNonEmpty && this._checkSyncCompatibility && typeof this._replica.exportSnapshot === "function") {
               const localSnapshot = this._replica.exportSnapshot();
-              const compat = this._checkSyncCompatibility({
+              compatResult = this._checkSyncCompatibility({
                 localSnapshot,
-                remoteSnapshot: msg.snapshot
+                remoteSnapshot: msg.snapshot,
+                unacknowledgedOps
               });
-              if (!compat || !compat.compatible) {
+              if (!compatResult || !compatResult.compatible) {
                 const conflictErr = new Error(
                   "Local edits diverge from the active room snapshot and were preserved safely offline."
                 );
                 conflictErr.code = "SYNC_DIVERGENCE_CONFLICT";
                 conflictErr.conflict = {
-                  reason: compat?.reason ?? "divergent_local_state",
+                  reason: compatResult?.reason ?? "divergent_local_state",
                   localSnapshot,
                   remoteSnapshot: msg.snapshot
                 };
@@ -310,7 +390,21 @@ export class WebSocketTransportAdapter {
               }
             }
 
-            if (isNonEmpty && this._replaceReplicaForSync) {
+            const alreadyMatchesRemote =
+              isNonEmpty &&
+              ((compatResult && compatResult.identical) ||
+                (typeof this._replica.exportSnapshot === "function" &&
+                  areSnapshotsIdentical(this._replica.exportSnapshot(), msg.snapshot)));
+
+            if (
+              isNonEmpty &&
+              this._reconcileOnSync &&
+              typeof this._replica.reconcileWithRemoteSnapshot === "function"
+            ) {
+              this._replica.reconcileWithRemoteSnapshot(msg.snapshot);
+            } else if (alreadyMatchesRemote) {
+              // Keep existing replica & unacknowledged ops intact for idempotent flush after sync
+            } else if (isNonEmpty && this._replaceReplicaForSync) {
               const previousReplica = this._replica;
               const freshReplica = this._replaceReplicaForSync(this.siteId);
               freshReplica.importSnapshot(msg.snapshot);
@@ -348,6 +442,7 @@ export class WebSocketTransportAdapter {
             this._onSyncStateChange?.({ state: "synchronized", syncId: msg.syncId });
             settled = true;
             resolve(this._joinedMsg);
+            this._replica?.flushOutbound?.();
           } catch (err) {
             if (!settled) failJoin(err);
             else this._onError?.(err);
@@ -373,12 +468,56 @@ export class WebSocketTransportAdapter {
           return;
         }
 
+        if (msg.type === "operation_batch") {
+          const envelopes = Array.isArray(msg.envelopes) ? msg.envelopes : [];
+          if (this._syncState === "synchronizing") {
+            this._syncOpBuffer.push(...envelopes);
+            return;
+          }
+          if (this._replica) {
+            try {
+              for (const envelope of envelopes) {
+                const result = this._replica.receive(envelope);
+                this._onRemoteOperation?.({ envelope, result });
+              }
+            } catch (err) {
+              this._onError?.(err);
+            }
+          } else {
+            for (const envelope of envelopes) {
+              this._onRemoteOperation?.({ envelope, result: null });
+            }
+          }
+          return;
+        }
+
         if (msg.type === "operation_ack") {
-          this._onOperationAck?.({
-            roomId: msg.roomId,
-            opId: msg.opId,
-            durable: msg.durable === true
-          });
+          const rawOpIds = Array.isArray(msg.opIds)
+            ? msg.opIds
+            : typeof msg.opId === "string"
+              ? [msg.opId]
+              : [];
+          const seen = new Set();
+          const candidateOpIds = [];
+          for (const id of rawOpIds) {
+            if (typeof id === "string" && id.length > 0 && !seen.has(id)) {
+              seen.add(id);
+              candidateOpIds.push(id);
+            }
+          }
+          this._replica?.acknowledgeOperations?.(candidateOpIds, { durable: msg.durable === true });
+          const ackedIds =
+            this._replica && typeof this._replica.isOperationAcked === "function"
+              ? candidateOpIds.filter((id) => this._replica.isOperationAcked(id))
+              : candidateOpIds;
+          for (const opId of ackedIds) {
+            this._onOperationAck?.({
+              roomId: msg.roomId,
+              opId,
+              opIds: ackedIds,
+              durable: msg.durable === true
+            });
+          }
           return;
         }
 
@@ -388,6 +527,34 @@ export class WebSocketTransportAdapter {
           if (msg.opId !== undefined) {
             serverErr.opId = msg.opId;
           }
+          if (msg.opIds !== undefined) {
+            serverErr.opIds = msg.opIds;
+          }
+          const errOpIds = Array.isArray(msg.opIds)
+            ? msg.opIds
+            : typeof msg.opId === "string"
+              ? [msg.opId]
+              : [];
+
+          if (settled) {
+            if (
+              msg.code === "INVALID_OPERATION" ||
+              msg.code === "ROOM_CAPACITY_EXCEEDED" ||
+              msg.code === "INVALID_BATCH" ||
+              msg.code === "INVALID_ENVELOPE" ||
+              msg.code === "SENDER_MISMATCH" ||
+              msg.code === "PAYLOAD_TOO_LARGE"
+            ) {
+              if (errOpIds.length > 0) {
+                this._replica?.markOperationsRejected?.(errOpIds, serverErr);
+              }
+            } else if (msg.code === "PERSISTENCE_FAILED") {
+              this._replica?.requeueInFlight?.(errOpIds.length > 0 ? errOpIds : null);
+            } else if (msg.code === "RATE_LIMIT_EXCEEDED") {
+              this._replica?.requeueInFlight?.();
+            }
+          }
+
           if (!settled) {
             failJoin(serverErr);
           } else {
@@ -406,12 +573,14 @@ export class WebSocketTransportAdapter {
       });
 
       ws.addEventListener("close", (event) => {
+        this._clearTimers();
         this._connected = false;
         this._joined = false;
         this._syncState = "disconnected";
         this._pendingSyncId = null;
         this._syncOpBuffer = [];
         this._ws = null;
+        this._replica?.requeueInFlight?.();
         if (!settled) {
           failJoin(new Error(`WebSocket closed before joining room (code: ${event.code})`));
         }
@@ -420,8 +589,52 @@ export class WebSocketTransportAdapter {
     });
   }
 
+  _clearTimers() {
+    if (this._backpressureTimer !== null) {
+      clearTimeout(this._backpressureTimer);
+      this._backpressureTimer = null;
+    }
+  }
+
+  _scheduleBackpressureFlush() {
+    if (this._backpressureTimer !== null || !this._connected || this._syncState !== "synchronized") {
+      return;
+    }
+    this._backpressureTimer = setTimeout(() => {
+      this._backpressureTimer = null;
+      if (this.canSend()) {
+        this._replica?.flushOutbound?.();
+      }
+    }, BACKPRESSURE_POLL_MS);
+  }
+
+  isBackpressured() {
+    return Boolean(
+      this._ws &&
+      typeof this._ws.bufferedAmount === "number" &&
+      this._ws.bufferedAmount > this._maxBufferedBytes
+    );
+  }
+
+  canSend() {
+    if (
+      !this._ws ||
+      !this._connected ||
+      !this._joined ||
+      this._syncState !== "synchronized" ||
+      this._ws.readyState !== this._WebSocketImpl.OPEN
+    ) {
+      return false;
+    }
+    if (this.isBackpressured()) {
+      this._scheduleBackpressureFlush();
+      return false;
+    }
+    return true;
+  }
+
   /**
-   * Sends a replication envelope to the joined room via WebSocket.
+   * Sends a single replication envelope to the joined room via WebSocket.
    * Implements ReplicaSession's transport interface.
    * @param {any} envelope
    */
@@ -446,10 +659,45 @@ export class WebSocketTransportAdapter {
   }
 
   /**
+   * Sends a bounded batch of replication envelopes to the joined room via WebSocket.
+   * Returns `false` if socket send buffer backpressure requires pausing.
+   * @param {Array<any>} envelopes
+   * @returns {boolean}
+   */
+  sendBatch(envelopes) {
+    if (
+      !this._ws ||
+      !this._connected ||
+      !this._joined ||
+      this._syncState !== "synchronized" ||
+      this._ws.readyState !== this._WebSocketImpl.OPEN
+    ) {
+      throw new Error("Cannot send operation batch: WebSocket transport is not synchronized in a room");
+    }
+    if (!Array.isArray(envelopes) || envelopes.length === 0) {
+      return true;
+    }
+    if (this.isBackpressured()) {
+      this._scheduleBackpressureFlush();
+      return false;
+    }
+
+    this._ws.send(
+      JSON.stringify({
+        type: "operation_batch",
+        roomId: this.roomId,
+        envelopes
+      })
+    );
+    return true;
+  }
+
+  /**
    * Closes the WebSocket connection cleanly.
    * @returns {Promise<void>}
    */
   close() {
+    this._clearTimers();
     if (!this._ws) {
       this._connected = false;
       this._joined = false;

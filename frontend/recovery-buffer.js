@@ -14,6 +14,7 @@ import {
   normalizeDocumentTitle,
   validateAndCloneSnapshot
 } from "./document-store.js";
+import { validateAndNormalizeReplicationState } from "../replication/replica.js";
 
 export const SYNC_RECOVERY_KEY_PREFIX = "sync:recovery:v1:";
 export const RECOVERY_SCHEMA_VERSION = 1;
@@ -82,6 +83,18 @@ export function validateRecoveryEntry(raw, expectedDocId = null) {
     }
   }
 
+  let validatedReplication = null;
+  if (raw.replication !== undefined && raw.replication !== null) {
+    try {
+      validatedReplication = validateAndNormalizeReplicationState(
+        raw.replication,
+        validatedSnapshot
+      );
+    } catch {
+      return null;
+    }
+  }
+
   return {
     schemaVersion: RECOVERY_SCHEMA_VERSION,
     docId: raw.docId,
@@ -91,7 +104,8 @@ export function validateRecoveryEntry(raw, expectedDocId = null) {
     capturedAt: raw.capturedAt,
     dirtyContent,
     dirtyMetadata,
-    snapshot: validatedSnapshot
+    snapshot: validatedSnapshot,
+    replication: validatedReplication
   };
 }
 
@@ -127,7 +141,8 @@ export function createRecoveryBuffer(options = {}) {
       capturedAt: typeof entry?.capturedAt === "number" ? entry.capturedAt : now(),
       dirtyContent: Boolean(entry?.dirtyContent),
       dirtyMetadata: Boolean(entry?.dirtyMetadata),
-      snapshot: entry?.dirtyContent ? entry?.snapshot : null
+      snapshot: entry?.dirtyContent ? entry?.snapshot : null,
+      replication: entry?.dirtyContent ? entry?.replication ?? null : null
     };
 
     const validated = validateRecoveryEntry(candidate);
@@ -186,10 +201,10 @@ export function createRecoveryBuffer(options = {}) {
     }
   }
 
-  function listAll() {
+  function listAllWithStatus() {
     const storage = resolveStorage();
     if (!storage || typeof storage.length !== "number" || typeof storage.key !== "function") {
-      return [];
+      return { entries: [], corruptEntries: [] };
     }
 
     const keys = [];
@@ -200,49 +215,60 @@ export function createRecoveryBuffer(options = {}) {
           keys.push(key);
         }
       }
-    } catch {
-      return [];
+    } catch (err) {
+      return {
+        entries: [],
+        corruptEntries: [{ key: null, docId: null, error: err?.message || "Failed to enumerate recovery keys" }]
+      };
     }
 
     const entries = [];
+    const corruptEntries = [];
     for (const key of keys) {
       const expectedDocId = key.slice(SYNC_RECOVERY_KEY_PREFIX.length);
       if (!expectedDocId) {
-        try {
-          storage.removeItem(key);
-        } catch {
-          // ignore cleanup failure
-        }
+        corruptEntries.push({
+          key,
+          docId: null,
+          error: "Malformed recovery key without document ID"
+        });
         continue;
       }
       let validated = null;
+      let parseError = null;
       try {
         const raw = storage.getItem(key);
         if (typeof raw === "string" && raw.length > 0) {
           validated = validateRecoveryEntry(JSON.parse(raw), expectedDocId);
         }
-      } catch {
+      } catch (err) {
         validated = null;
+        parseError = err?.message || "Invalid JSON in recovery entry";
       }
       if (validated) {
         entries.push(validated);
       } else {
-        try {
-          storage.removeItem(key);
-        } catch {
-          // ignore cleanup failure
-        }
+        corruptEntries.push({
+          key,
+          docId: expectedDocId,
+          error: parseError || "Malformed recovery entry payload"
+        });
       }
     }
 
-    return entries;
+    return { entries, corruptEntries };
+  }
+
+  function listAll() {
+    return listAllWithStatus().entries;
   }
 
   return {
     save,
     get,
     clear,
-    listAll
+    listAll,
+    listAllWithStatus
   };
 }
 
@@ -266,22 +292,49 @@ export async function recoverPendingDrafts({ documentStore, recoveryBuffer }) {
   const result = {
     recoveredIds: [],
     discardedIds: [],
-    failedIds: []
+    failedIds: [],
+    corruptEntries: [],
+    corruptStoreDocIds: []
   };
 
   if (!documentStore || !recoveryBuffer) {
     return result;
   }
 
-  const entries = recoveryBuffer.listAll();
+  const listed =
+    typeof recoveryBuffer.listAllWithStatus === "function"
+      ? recoveryBuffer.listAllWithStatus()
+      : { entries: recoveryBuffer.listAll(), corruptEntries: [] };
+  const entries = Array.isArray(listed?.entries) ? listed.entries : [];
+  result.corruptEntries = Array.isArray(listed?.corruptEntries) ? listed.corruptEntries : [];
+
+  let docs = [];
+  let corruptRecords = [];
+  if (typeof documentStore.listDocumentsSafe === "function") {
+    const safeResult = await documentStore.listDocumentsSafe();
+    docs = Array.isArray(safeResult?.documents) ? safeResult.documents : [];
+    corruptRecords = Array.isArray(safeResult?.corruptRecords) ? safeResult.corruptRecords : [];
+  } else if (entries.length > 0) {
+    docs = await documentStore.listDocuments();
+  }
+  result.corruptStoreDocIds = corruptRecords
+    .map((record) => record?.id)
+    .filter((id) => typeof id === "string" && id.length > 0);
+
   if (entries.length === 0) {
     return result;
   }
 
-  const docs = await documentStore.listDocuments();
+  const corruptDocIds = new Set(result.corruptStoreDocIds);
   const docsById = new Map(docs.map((doc) => [doc.id, doc]));
 
   for (const entry of entries) {
+    if (corruptDocIds.has(entry.docId)) {
+      // Do not clear the recovery entry when its IndexedDB record is corrupted.
+      result.failedIds.push(entry.docId);
+      continue;
+    }
+
     const confirmed = docsById.get(entry.docId);
     if (!confirmed) {
       // Document was deleted or never confirmed in IndexedDB: never resurrect it.
@@ -301,6 +354,9 @@ export async function recoverPendingDrafts({ documentStore, recoveryBuffer }) {
       if (entry.dirtyContent) {
         await documentStore.updateContent(confirmed.id, {
           snapshot: entry.snapshot,
+          ...(entry.replication !== null && entry.replication !== undefined
+            ? { replication: entry.replication }
+            : {}),
           title: entry.dirtyMetadata ? entry.title : confirmed.title,
           roomId: entry.roomId || confirmed.roomId
         });

@@ -7,6 +7,7 @@
  */
 
 import { RGADocument } from "../core/rga.js";
+import { validateAndNormalizeReplicationState } from "../replication/replica.js";
 
 export const DEFAULT_DB_NAME = "sync-documents";
 export const DEFAULT_DB_VERSION = 1;
@@ -115,6 +116,13 @@ function makeError(message, code, cause) {
   return err;
 }
 
+function validateOptionalReplication(rawReplication, snapshot) {
+  if (rawReplication === undefined || rawReplication === null) {
+    return null;
+  }
+  return validateAndNormalizeReplicationState(rawReplication, snapshot);
+}
+
 function normalizeStoreRecord(raw) {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
     throw makeError("Malformed document record: expected an object", "INVALID_DOCUMENT_RECORD");
@@ -139,6 +147,7 @@ function normalizeStoreRecord(raw) {
   }
 
   const { snapshot, charCount } = validateAndCloneSnapshot(raw.snapshot);
+  const replication = validateOptionalReplication(raw.replication, snapshot);
   return {
     id: raw.id,
     title: normalizeDocumentTitle(raw.title),
@@ -147,6 +156,7 @@ function normalizeStoreRecord(raw) {
     roomId: raw.roomId,
     schemaVersion: DOCUMENT_SCHEMA_VERSION,
     snapshot,
+    replication,
     charCount
   };
 }
@@ -194,6 +204,21 @@ export function createDocumentStore(options = {}) {
   let openPromise = null;
   let closed = false;
   const inFlightWrites = new Set();
+  const docWriteQueues = new Map();
+
+  function enqueueDocWrite(docId, taskFn) {
+    const key = typeof docId === "string" && docId.length > 0 ? docId : "__global__";
+    const prev = docWriteQueues.get(key) ?? Promise.resolve();
+    const next = prev.then(() => taskFn(), () => taskFn());
+    const cleanup = () => {
+      if (docWriteQueues.get(key) === settled) {
+        docWriteQueues.delete(key);
+      }
+    };
+    const settled = next.then(cleanup, cleanup);
+    docWriteQueues.set(key, settled);
+    return trackWrite(next);
+  }
 
   function trackWrite(promise) {
     const hadNone = inFlightWrites.size === 0;
@@ -314,6 +339,7 @@ export function createDocumentStore(options = {}) {
       const timestamp = now();
       const rawSnapshot = initial.snapshot !== undefined ? initial.snapshot : createEmptySnapshot();
       const { snapshot, charCount } = validateAndCloneSnapshot(rawSnapshot);
+      const replication = validateOptionalReplication(initial.replication, snapshot);
 
       const record = {
         id,
@@ -323,6 +349,7 @@ export function createDocumentStore(options = {}) {
         roomId,
         schemaVersion: DOCUMENT_SCHEMA_VERSION,
         snapshot,
+        replication,
         charCount
       };
 
@@ -358,6 +385,7 @@ export function createDocumentStore(options = {}) {
 
   /**
    * Lists all persisted documents ordered by most recently modified (`updatedAt` descending).
+   * Strict: rejects if any record fails validation.
    */
   async function listDocuments() {
     const database = await open();
@@ -374,15 +402,57 @@ export function createDocumentStore(options = {}) {
   }
 
   /**
+   * Lists persisted documents with per-record error isolation so one corrupted record
+   * does not prevent healthy documents from loading or recovering. Preserves corrupt
+   * IndexedDB records untouched.
+   *
+   * @returns {Promise<{
+   *   documents: any[],
+   *   corruptRecords: Array<{ id: string | null, title: string | null, error: Error, code: string }>
+   * }>}
+   */
+  async function listDocumentsSafe() {
+    const database = await open();
+    const tx = database.transaction([DOCUMENTS_STORE_NAME], "readonly");
+    const store = tx.objectStore(DOCUMENTS_STORE_NAME);
+    const rawItems = await wrapRequest(store.getAll(), "Failed to list documents");
+
+    const documents = [];
+    const corruptRecords = [];
+    for (const raw of rawItems) {
+      try {
+        documents.push(normalizeStoreRecord(raw));
+      } catch (err) {
+        const error = err instanceof Error ? err : new Error(String(err));
+        corruptRecords.push({
+          id: typeof raw?.id === "string" ? raw.id : null,
+          title: typeof raw?.title === "string" ? raw.title : null,
+          error,
+          code: typeof error.code === "string" ? error.code : "CORRUPTED_RECOVERY_STATE"
+        });
+      }
+    }
+
+    documents.sort((a, b) => {
+      if (b.updatedAt !== a.updatedAt) return b.updatedAt - a.updatedAt;
+      if (b.createdAt !== a.createdAt) return b.createdAt - a.createdAt;
+      return a.id.localeCompare(b.id);
+    });
+
+    return { documents, corruptRecords };
+  }
+
+  /**
    * Updates document metadata (`title` and/or `roomId`) atomically and updates `updatedAt`.
+   * Serialized per document ID.
    * @param {string} id
    * @param {{ title?: string, roomId?: string, updatedAt?: number }} patch
    */
   async function updateMetadata(id, patch = {}) {
-    return trackWrite((async () => {
-      if (typeof id !== "string" || id.trim().length === 0) {
-        throw makeError("Document id must be a non-empty string", "INVALID_DOCUMENT_ID");
-      }
+    if (typeof id !== "string" || id.trim().length === 0) {
+      return trackWrite(Promise.reject(makeError("Document id must be a non-empty string", "INVALID_DOCUMENT_ID")));
+    }
+    return enqueueDocWrite(id, async () => {
       if (patch.roomId !== undefined && !isValidDocumentRoomId(patch.roomId)) {
         throw makeError("Invalid collaboration roomId", "INVALID_ROOM_ID");
       }
@@ -418,7 +488,7 @@ export function createDocumentStore(options = {}) {
       await txDone;
 
       return normalizeStoreRecord(nextRecord);
-    })());
+    });
   }
 
   /**
@@ -427,10 +497,10 @@ export function createDocumentStore(options = {}) {
    * @param {{ snapshot: any, title?: string, roomId?: string, updatedAt?: number }} payload
    */
   async function updateContent(id, payload) {
-    return trackWrite((async () => {
-      if (typeof id !== "string" || id.trim().length === 0) {
-        throw makeError("Document id must be a non-empty string", "INVALID_DOCUMENT_ID");
-      }
+    if (typeof id !== "string" || id.trim().length === 0) {
+      return trackWrite(Promise.reject(makeError("Document id must be a non-empty string", "INVALID_DOCUMENT_ID")));
+    }
+    return enqueueDocWrite(id, async () => {
       if (!payload || typeof payload !== "object") {
         throw makeError("Update payload must be an object", "INVALID_PAYLOAD");
       }
@@ -439,6 +509,10 @@ export function createDocumentStore(options = {}) {
       }
 
       const { snapshot, charCount } = validateAndCloneSnapshot(payload.snapshot);
+      const explicitReplication =
+        payload.replication !== undefined
+          ? validateOptionalReplication(payload.replication, snapshot)
+          : undefined;
 
       const database = await open();
       const tx = database.transaction([DOCUMENTS_STORE_NAME], "readwrite");
@@ -457,11 +531,14 @@ export function createDocumentStore(options = {}) {
       }
 
       const current = normalizeStoreRecord(existingRaw);
+      const nextReplication =
+        explicitReplication !== undefined ? explicitReplication : current.replication;
       const nextRecord = {
         ...current,
         title: payload.title !== undefined ? normalizeDocumentTitle(payload.title) : current.title,
         roomId: payload.roomId !== undefined ? payload.roomId : current.roomId,
         snapshot,
+        replication: nextReplication,
         charCount,
         updatedAt:
           typeof payload.updatedAt === "number" && Number.isFinite(payload.updatedAt)
@@ -473,7 +550,49 @@ export function createDocumentStore(options = {}) {
       await txDone;
 
       return normalizeStoreRecord(nextRecord);
-    })());
+    });
+  }
+
+  /**
+   * Atomically updates durable replication state on an existing document record
+   * while validating against the currently persisted snapshot.
+   * @param {string} id
+   * @param {any} replicationState
+   */
+  async function updateReplicationState(id, replicationState) {
+    if (typeof id !== "string" || id.trim().length === 0) {
+      return trackWrite(Promise.reject(makeError("Document id must be a non-empty string", "INVALID_DOCUMENT_ID")));
+    }
+    return enqueueDocWrite(id, async () => {
+      const database = await open();
+      const tx = database.transaction([DOCUMENTS_STORE_NAME], "readwrite");
+      const txDone = wrapTransaction(tx, `Failed to persist replication state for "${id}"`);
+      txDone.catch(() => {});
+      const store = tx.objectStore(DOCUMENTS_STORE_NAME);
+
+      const existingRaw = await wrapRequest(store.get(id), `Failed to load document "${id}"`);
+      if (existingRaw === undefined || existingRaw === null) {
+        try {
+          tx.abort();
+        } catch {
+          // ignore abort error
+        }
+        throw makeError(`Document "${id}" does not exist`, "DOCUMENT_NOT_FOUND");
+      }
+
+      const current = normalizeStoreRecord(existingRaw);
+      const replication = validateOptionalReplication(replicationState, current.snapshot);
+      const nextRecord = {
+        ...current,
+        replication,
+        updatedAt: Math.max(now(), current.updatedAt)
+      };
+
+      await wrapRequest(store.put(nextRecord), `Failed to write replication state for "${id}"`);
+      await txDone;
+
+      return normalizeStoreRecord(nextRecord);
+    });
   }
 
   /**
@@ -526,11 +645,10 @@ export function createDocumentStore(options = {}) {
    * @param {string} id
    */
   async function deleteDocument(id) {
-    return trackWrite((async () => {
-      if (typeof id !== "string" || id.trim().length === 0) {
-        throw makeError("Document id must be a non-empty string", "INVALID_DOCUMENT_ID");
-      }
-
+    if (typeof id !== "string" || id.trim().length === 0) {
+      return trackWrite(Promise.reject(makeError("Document id must be a non-empty string", "INVALID_DOCUMENT_ID")));
+    }
+    return enqueueDocWrite(id, async () => {
       const database = await open();
       const tx = database.transaction([DOCUMENTS_STORE_NAME], "readwrite");
       const txDone = wrapTransaction(tx, `Failed to delete document "${id}"`);
@@ -550,7 +668,7 @@ export function createDocumentStore(options = {}) {
       await wrapRequest(store.delete(id), `Failed to delete document "${id}"`);
       await txDone;
       return { deletedId: id };
-    })());
+    });
   }
 
   /**
@@ -565,13 +683,24 @@ export function createDocumentStore(options = {}) {
     }
   }
 
+  /**
+   * Clears a closed store flag (e.g., on BFCache `pageshow` restore) so subsequent
+   * operations can safely reopen IndexedDB.
+   */
+  function reopen() {
+    closed = false;
+  }
+
   return {
     open,
+    reopen,
     createDocument,
     getDocument,
     listDocuments,
+    listDocumentsSafe,
     updateMetadata,
     updateContent,
+    updateReplicationState,
     duplicateDocument,
     deleteDocument,
     hasInFlightWrites,

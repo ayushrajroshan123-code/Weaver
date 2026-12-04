@@ -28,12 +28,25 @@ import { isValidDocumentRoomId } from "./document-store.js";
  *   remoteText: string
  * }}
  */
-export function checkSnapshotCompatibility(localSnapshot, remoteSnapshot) {
+export function checkSnapshotCompatibility(localSnapshot, remoteSnapshot, options = {}) {
   if (!localSnapshot || typeof localSnapshot !== "object") {
     throw new TypeError("localSnapshot must be an object");
   }
   if (!remoteSnapshot || typeof remoteSnapshot !== "object") {
     throw new TypeError("remoteSnapshot must be an object");
+  }
+
+  const unackedInsertByKey = new Map();
+  const unackedDeleteTargets = new Set();
+  if (Array.isArray(options?.unacknowledgedOps)) {
+    for (const env of options.unacknowledgedOps) {
+      if (!env || typeof env !== "object" || !env.op) continue;
+      if (env.op.type === "insert" && env.op.id) {
+        unackedInsertByKey.set(`${env.op.id.counter}:${env.op.id.siteId}`, env.op);
+      } else if (env.op.type === "delete" && typeof env.op.targetId === "string") {
+        unackedDeleteTargets.add(env.op.targetId);
+      }
+    }
   }
 
   // Validate remote snapshot cleanly via RGADocument and compute visible remote text
@@ -83,6 +96,20 @@ export function checkSnapshotCompatibility(localSnapshot, remoteSnapshot) {
     const key = `${ln.id.counter}:${ln.id.siteId}`;
     const rn = remoteByKey.get(key);
     if (!rn) {
+      const unackedOp = unackedInsertByKey.get(key);
+      if (unackedOp && unackedOp.originId === ln.originId && unackedOp.value === ln.value) {
+        if (!ln.deleted || unackedDeleteTargets.has(key)) {
+          continue;
+        }
+        return {
+          compatible: false,
+          reason: "local_unshared_deletions",
+          identical: false,
+          localNodeCount: localNodes.length,
+          remoteNodeCount: remoteNodes.length,
+          remoteText
+        };
+      }
       return {
         compatible: false,
         reason: "local_unshared_nodes",
@@ -102,7 +129,7 @@ export function checkSnapshotCompatibility(localSnapshot, remoteSnapshot) {
         remoteText
       };
     }
-    if (ln.deleted && !rn.deleted) {
+    if (ln.deleted && !rn.deleted && !unackedDeleteTargets.has(key)) {
       return {
         compatible: false,
         reason: "local_unshared_deletions",
@@ -121,10 +148,24 @@ export function checkSnapshotCompatibility(localSnapshot, remoteSnapshot) {
   for (const op of localPendingOps) {
     const key = `${op.id.counter}:${op.id.siteId}`;
     const target = remoteByKey.get(key) || remotePendingOpsByKey.get(key);
-    if (!target || target.originId !== op.originId || target.value !== op.value) {
+    if (!target) {
+      const unackedOp = unackedInsertByKey.get(key);
+      if (unackedOp && unackedOp.originId === op.originId && unackedOp.value === op.value) {
+        continue;
+      }
       return {
         compatible: false,
         reason: "local_pending_operations",
+        identical: false,
+        localNodeCount: localNodes.length,
+        remoteNodeCount: remoteNodes.length,
+        remoteText
+      };
+    }
+    if (target.originId !== op.originId || target.value !== op.value) {
+      return {
+        compatible: false,
+        reason: "invariant_mismatch",
         identical: false,
         localNodeCount: localNodes.length,
         remoteNodeCount: remoteNodes.length,
@@ -137,7 +178,7 @@ export function checkSnapshotCompatibility(localSnapshot, remoteSnapshot) {
   for (const targetId of localPendingDels) {
     const rn = remoteByKey.get(targetId);
     const resolvedRemotely = rn && rn.deleted === true;
-    if (!resolvedRemotely && !remotePendingDelSet.has(targetId)) {
+    if (!resolvedRemotely && !remotePendingDelSet.has(targetId) && !unackedDeleteTargets.has(targetId)) {
       return {
         compatible: false,
         reason: "local_pending_deletions",

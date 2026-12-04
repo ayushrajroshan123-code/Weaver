@@ -13,6 +13,8 @@ import { createFileRoomStore } from "./room-store.js";
 
 const DEFAULT_MAX_MESSAGE_BYTES = 65536;
 const DEFAULT_MAX_SNAPSHOT_BYTES = 1048576;
+export const DEFAULT_MAX_BATCH_OPS = 128;
+export const DEFAULT_MAX_BATCH_BYTES = 49152;
 const DEFAULT_MAX_ROOMS = 500;
 const DEFAULT_MAX_CONNECTIONS = 1000;
 const DEFAULT_MAX_CLIENTS_PER_ROOM = 64;
@@ -368,6 +370,50 @@ function isValidOperationPayload(op) {
   return false;
 }
 
+function extractCandidateOpIds(msg) {
+  if (!msg || typeof msg !== "object") {
+    return [];
+  }
+  if (msg.type === "operation_batch" && Array.isArray(msg.envelopes)) {
+    return msg.envelopes
+      .map((item) => (item && typeof item === "object" && typeof item.opId === "string" && item.opId.length > 0 ? item.opId : null))
+      .filter(Boolean);
+  }
+  if (
+    msg.type === "operation" &&
+    msg.envelope &&
+    typeof msg.envelope === "object" &&
+    typeof msg.envelope.opId === "string" &&
+    msg.envelope.opId.length > 0
+  ) {
+    return [msg.envelope.opId];
+  }
+  return [];
+}
+
+function createOperationIdentityRecord(envelope) {
+  const { op } = envelope;
+  if (op.type === "insert") {
+    return JSON.stringify([
+      envelope.opId,
+      envelope.fromSiteId,
+      envelope.seq,
+      "insert",
+      op.id.counter,
+      op.id.siteId,
+      op.originId,
+      op.value
+    ]);
+  }
+  return JSON.stringify([
+    envelope.opId,
+    envelope.fromSiteId,
+    envelope.seq,
+    "delete",
+    op.targetId
+  ]);
+}
+
 function validateEnvelope(envelope, boundSiteId) {
   if (!envelope || typeof envelope !== "object" || Array.isArray(envelope)) {
     return { code: "INVALID_ENVELOPE", message: "Envelope must be a plain object" };
@@ -443,6 +489,13 @@ export function createSyncWebSocketServer(options = {}) {
   const host = options.host ?? "127.0.0.1";
   const port = options.port ?? 0;
   const maxMessageBytes = parsePositiveLimit(options.maxMessageBytes, DEFAULT_MAX_MESSAGE_BYTES, "maxMessageBytes");
+  const maxBatchOps = parsePositiveLimit(options.maxBatchOps, DEFAULT_MAX_BATCH_OPS, "maxBatchOps");
+  const configuredMaxBatchBytes = parsePositiveLimit(
+    options.maxBatchBytes,
+    DEFAULT_MAX_BATCH_BYTES,
+    "maxBatchBytes"
+  );
+  const maxBatchBytes = Math.min(configuredMaxBatchBytes, maxMessageBytes);
   const maxSnapshotBytes =
     options.maxSnapshotBytes !== undefined
       ? parsePositiveLimit(options.maxSnapshotBytes, DEFAULT_MAX_SNAPSHOT_BYTES, "maxSnapshotBytes")
@@ -490,8 +543,10 @@ export function createSyncWebSocketServer(options = {}) {
   const connections = new Map();
   /** @type {Map<string, { syncId: string, roomId: string, requesterSiteId: string, requesterWs: WebSocket, providerSiteId: string, providerWs: WebSocket | null }>} */
   const pendingSyncs = new Map();
-  /** @type {Map<string, { persistedExists: boolean, snapshot: any }>} */
+  /** @type {Map<string, { persistedExists: boolean, snapshot: any, acceptedOpIdentities: Map<string, string> }>} */
   const roomStates = new Map();
+  /** @type {Map<string, { persistedExists: boolean, snapshot: any, acceptedOpIdentities: Map<string, string> }>} */
+  const inMemoryRoomBatches = new Map();
   /** @type {Map<string, Promise<any>>} */
   const roomQueues = new Map();
   /** @type {Set<WebSocket>} */
@@ -546,6 +601,7 @@ export function createSyncWebSocketServer(options = {}) {
         void enqueueRoomTask(state.roomId, () => {
           if (!rooms.has(state.roomId)) {
             roomStates.delete(state.roomId);
+            inMemoryRoomBatches.delete(state.roomId);
           }
         });
       }
@@ -581,7 +637,16 @@ export function createSyncWebSocketServer(options = {}) {
 
   async function ensureRoomStateLoaded(roomId) {
     if (!roomStore) {
-      return { persistedExists: false, snapshot: createEmptySnapshot() };
+      let memState = inMemoryRoomBatches.get(roomId);
+      if (!memState) {
+        memState = {
+          persistedExists: false,
+          snapshot: createEmptySnapshot(),
+          acceptedOpIdentities: new Map()
+        };
+        inMemoryRoomBatches.set(roomId, memState);
+      }
+      return memState;
     }
     const existing = roomStates.get(roomId);
     if (existing) {
@@ -589,8 +654,8 @@ export function createSyncWebSocketServer(options = {}) {
     }
     const loaded = await roomStore.loadRoom(roomId);
     const entry = loaded
-      ? { persistedExists: true, snapshot: loaded.snapshot }
-      : { persistedExists: false, snapshot: createEmptySnapshot() };
+      ? { persistedExists: true, snapshot: loaded.snapshot, acceptedOpIdentities: new Map() }
+      : { persistedExists: false, snapshot: createEmptySnapshot(), acceptedOpIdentities: new Map() };
     roomStates.set(roomId, entry);
     return entry;
   }
@@ -776,6 +841,7 @@ export function createSyncWebSocketServer(options = {}) {
         joiningSockets.delete(ws);
         if (!rooms.has(msg.roomId)) {
           roomStates.delete(msg.roomId);
+          inMemoryRoomBatches.delete(msg.roomId);
         }
       }
     });
@@ -792,81 +858,127 @@ export function createSyncWebSocketServer(options = {}) {
       return;
     }
 
+    const candidateOpIds = extractCandidateOpIds(msg);
+    const opErrorExtra =
+      candidateOpIds.length > 0
+        ? { opId: candidateOpIds[0], opIds: candidateOpIds, durable: false }
+        : { durable: false };
+
     if (msg.roomId !== undefined && msg.roomId !== state.roomId) {
-      sendError(ws, "ROOM_MISMATCH", "Operation roomId does not match joined room");
+      sendError(ws, "ROOM_MISMATCH", "Operation roomId does not match joined room", opErrorExtra);
       return;
     }
 
     const validationErr = validateEnvelope(msg.envelope, state.siteId);
     if (validationErr) {
-      sendError(ws, validationErr.code, validationErr.message);
+      sendError(ws, validationErr.code, validationErr.message, opErrorExtra);
       return;
     }
 
     const targetRoomId = state.roomId;
     const envelopeCopy = structuredClone(msg.envelope);
+    const identityRecord = createOperationIdentityRecord(envelopeCopy);
 
     void enqueueRoomTask(targetRoomId, async () => {
-      if (roomStore) {
-        let roomState;
-        try {
-          roomState = await ensureRoomStateLoaded(targetRoomId);
-        } catch (loadErr) {
+      if (isShuttingDown) {
+        return;
+      }
+
+      let roomState;
+      try {
+        roomState = await ensureRoomStateLoaded(targetRoomId);
+      } catch (loadErr) {
+        sendError(
+          ws,
+          "PERSISTENCE_FAILED",
+          `Room persistence state unavailable: ${loadErr.message}`,
+          { opId: envelopeCopy.opId, opIds: [envelopeCopy.opId], durable: false }
+        );
+        return;
+      }
+
+      const existingIdentity = roomState.acceptedOpIdentities.get(envelopeCopy.opId);
+      if (existingIdentity !== undefined) {
+        if (existingIdentity !== identityRecord) {
           sendError(
             ws,
-            "PERSISTENCE_FAILED",
-            `Room persistence state unavailable: ${loadErr.message}`,
-            { opId: envelopeCopy.opId, durable: false }
+            "INVALID_OPERATION",
+            `Duplicate operation ID "${envelopeCopy.opId}" does not match original operation contents`,
+            { opId: envelopeCopy.opId, opIds: [envelopeCopy.opId], durable: false }
           );
           return;
         }
-
-        const candidateDoc = new RGADocument("_server-applier");
-        try {
-          candidateDoc.importSnapshot(roomState.snapshot);
-        } catch (snapshotErr) {
-          sendError(
-            ws,
-            "PERSISTENCE_FAILED",
-            `Corrupted in-memory room snapshot: ${snapshotErr.message}`,
-            { opId: envelopeCopy.opId, durable: false }
-          );
-          return;
-        }
-
-        let applyResult;
-        try {
-          applyResult = candidateDoc.applyRemote(structuredClone(envelopeCopy.op));
-        } catch (opErr) {
-          sendError(ws, "INVALID_OPERATION", opErr.message, {
+        if (ws.readyState === WebSocket.OPEN && connections.has(ws)) {
+          sendJson(ws, {
+            type: "operation_ack",
+            roomId: targetRoomId,
             opId: envelopeCopy.opId,
-            durable: false
+            opIds: [envelopeCopy.opId],
+            durable: Boolean(roomStore)
           });
+        }
+        return;
+      }
+
+      const candidateDoc = new RGADocument("_server-applier");
+      try {
+        candidateDoc.importSnapshot(roomState.snapshot);
+      } catch (snapshotErr) {
+        sendError(
+          ws,
+          "PERSISTENCE_FAILED",
+          `Corrupted in-memory room snapshot: ${snapshotErr.message}`,
+          { opId: envelopeCopy.opId, opIds: [envelopeCopy.opId], durable: false }
+        );
+        return;
+      }
+
+      let wasDeletedBefore = false;
+      if (envelopeCopy.op.type === "delete") {
+        const existingNode = candidateDoc.nodes.get(envelopeCopy.op.targetId);
+        wasDeletedBefore = Boolean(
+          (existingNode && existingNode.deleted) || candidateDoc.pendingDeletions.has(envelopeCopy.op.targetId)
+        );
+      }
+
+      let applyResult;
+      try {
+        applyResult = candidateDoc.applyRemote(structuredClone(envelopeCopy.op));
+      } catch (opErr) {
+        sendError(ws, "INVALID_OPERATION", opErr.message, {
+          opId: envelopeCopy.opId,
+          opIds: [envelopeCopy.opId],
+          durable: false
+        });
+        return;
+      }
+
+      const itemMutated =
+        envelopeCopy.op.type === "insert" ? applyResult.status !== "duplicate" : !wasDeletedBefore;
+      const shouldSave = itemMutated || (Boolean(roomStore) && !roomState.persistedExists);
+      if (shouldSave) {
+        const nextSnapshot = candidateDoc.exportSnapshot();
+        const nodeCount = Math.max(0, candidateDoc.nodes.size - 1);
+        const pendingOpCount = candidateDoc.pendingOpsById.size;
+        if (nodeCount + pendingOpCount > maxRoomNodes) {
+          sendError(
+            ws,
+            "ROOM_CAPACITY_EXCEEDED",
+            `Room "${targetRoomId}" exceeds maximum node limit (${maxRoomNodes})`,
+            { opId: envelopeCopy.opId, opIds: [envelopeCopy.opId], durable: false }
+          );
           return;
         }
-
-        if (applyResult.status !== "duplicate" || !roomState.persistedExists) {
-          const nextSnapshot = candidateDoc.exportSnapshot();
-          const nodeCount = Math.max(0, candidateDoc.nodes.size - 1);
-          const pendingOpCount = candidateDoc.pendingOpsById.size;
-          if (nodeCount + pendingOpCount > maxRoomNodes) {
-            sendError(
-              ws,
-              "ROOM_CAPACITY_EXCEEDED",
-              `Room "${targetRoomId}" exceeds maximum node limit (${maxRoomNodes})`,
-              { opId: envelopeCopy.opId, durable: false }
-            );
-            return;
-          }
-          if (Buffer.byteLength(JSON.stringify(nextSnapshot), "utf8") > maxSnapshotBytes) {
-            sendError(
-              ws,
-              "ROOM_CAPACITY_EXCEEDED",
-              `Room "${targetRoomId}" exceeds maximum persisted snapshot size (${maxSnapshotBytes} bytes)`,
-              { opId: envelopeCopy.opId, durable: false }
-            );
-            return;
-          }
+        if (Buffer.byteLength(JSON.stringify(nextSnapshot), "utf8") > maxSnapshotBytes) {
+          sendError(
+            ws,
+            "ROOM_CAPACITY_EXCEEDED",
+            `Room "${targetRoomId}" exceeds maximum persisted snapshot size (${maxSnapshotBytes} bytes)`,
+            { opId: envelopeCopy.opId, opIds: [envelopeCopy.opId], durable: false }
+          );
+          return;
+        }
+        if (roomStore) {
           try {
             await roomStore.saveRoom(targetRoomId, nextSnapshot);
           } catch (saveErr) {
@@ -874,14 +986,16 @@ export function createSyncWebSocketServer(options = {}) {
               ws,
               "PERSISTENCE_FAILED",
               `Failed to persist room operation: ${saveErr.message}`,
-              { opId: envelopeCopy.opId, durable: false }
+              { opId: envelopeCopy.opId, opIds: [envelopeCopy.opId], durable: false }
             );
             return;
           }
-          roomState.snapshot = nextSnapshot;
           roomState.persistedExists = true;
         }
+        roomState.snapshot = nextSnapshot;
       }
+
+      roomState.acceptedOpIdentities.set(envelopeCopy.opId, identityRecord);
 
       const room = rooms.get(targetRoomId);
       if (room) {
@@ -899,12 +1013,224 @@ export function createSyncWebSocketServer(options = {}) {
         }
       }
 
-      if (roomStore && ws.readyState === WebSocket.OPEN && connections.has(ws)) {
+      if (ws.readyState === WebSocket.OPEN && connections.has(ws)) {
         sendJson(ws, {
           type: "operation_ack",
           roomId: targetRoomId,
           opId: envelopeCopy.opId,
-          durable: true
+          opIds: [envelopeCopy.opId],
+          durable: Boolean(roomStore)
+        });
+      }
+    });
+  }
+
+  function handleOperationBatch(ws, msg, rawByteLength) {
+    const state = connections.get(ws);
+    if (!state) {
+      sendError(ws, "NOT_JOINED", "Must join a room before sending operation batches");
+      return;
+    }
+    if (!state.synchronized) {
+      sendError(ws, "SYNC_IN_PROGRESS", "Cannot send operation batches before synchronization completes");
+      return;
+    }
+
+    const candidateOpIds = extractCandidateOpIds(msg);
+    const batchErrorExtra =
+      candidateOpIds.length > 0 ? { opIds: candidateOpIds, durable: false } : { durable: false };
+
+    if (msg.roomId !== undefined && msg.roomId !== state.roomId) {
+      sendError(ws, "ROOM_MISMATCH", "Batch roomId does not match joined room", batchErrorExtra);
+      return;
+    }
+    if (rawByteLength > maxBatchBytes) {
+      sendError(
+        ws,
+        "PAYLOAD_TOO_LARGE",
+        `Operation batch exceeds max batch size of ${maxBatchBytes} bytes`,
+        batchErrorExtra
+      );
+      return;
+    }
+    if (!Array.isArray(msg.envelopes) || msg.envelopes.length === 0) {
+      sendError(ws, "INVALID_BATCH", "Operation batch envelopes must be a non-empty array", batchErrorExtra);
+      return;
+    }
+    if (msg.envelopes.length > maxBatchOps) {
+      sendError(
+        ws,
+        "INVALID_BATCH",
+        `Operation batch exceeds max count of ${maxBatchOps} operations`,
+        batchErrorExtra
+      );
+      return;
+    }
+
+    const envelopesCopy = [];
+    for (let i = 0; i < msg.envelopes.length; i += 1) {
+      const validationErr = validateEnvelope(msg.envelopes[i], state.siteId);
+      if (validationErr) {
+        sendError(ws, validationErr.code, validationErr.message, batchErrorExtra);
+        return;
+      }
+      envelopesCopy.push(structuredClone(msg.envelopes[i]));
+    }
+
+    const targetRoomId = state.roomId;
+    const batchOpIds = envelopesCopy.map((env) => env.opId);
+
+    void enqueueRoomTask(targetRoomId, async () => {
+      if (isShuttingDown) {
+        return;
+      }
+
+      let roomState;
+      try {
+        roomState = await ensureRoomStateLoaded(targetRoomId);
+      } catch (loadErr) {
+        sendError(
+          ws,
+          "PERSISTENCE_FAILED",
+          `Room persistence state unavailable: ${loadErr.message}`,
+          { opIds: batchOpIds, durable: false }
+        );
+        return;
+      }
+
+      const candidateDoc = new RGADocument("_server-applier");
+      try {
+        candidateDoc.importSnapshot(roomState.snapshot);
+      } catch (snapshotErr) {
+        sendError(
+          ws,
+          "PERSISTENCE_FAILED",
+          `Corrupted in-memory room snapshot: ${snapshotErr.message}`,
+          { opIds: batchOpIds, durable: false }
+        );
+        return;
+      }
+
+      const nextAcceptedIdentities = new Map(roomState.acceptedOpIdentities);
+      const newlyAcceptedEntries = [];
+      const relays = [];
+      let anyMutated = false;
+
+      for (const envelope of envelopesCopy) {
+        const identityRecord = createOperationIdentityRecord(envelope);
+        const existingIdentity = nextAcceptedIdentities.get(envelope.opId);
+
+        if (existingIdentity !== undefined) {
+          if (existingIdentity !== identityRecord) {
+            sendError(
+              ws,
+              "INVALID_OPERATION",
+              `Duplicate operation ID "${envelope.opId}" does not match original operation contents`,
+              { opIds: batchOpIds, durable: false }
+            );
+            return;
+          }
+          continue;
+        }
+
+        let wasDeletedBefore = false;
+        if (envelope.op.type === "delete") {
+          const existingNode = candidateDoc.nodes.get(envelope.op.targetId);
+          wasDeletedBefore = Boolean(
+            (existingNode && existingNode.deleted) || candidateDoc.pendingDeletions.has(envelope.op.targetId)
+          );
+        }
+
+        let applyResult;
+        try {
+          applyResult = candidateDoc.applyRemote(structuredClone(envelope.op));
+        } catch (opErr) {
+          sendError(ws, "INVALID_OPERATION", opErr.message, {
+            opIds: batchOpIds,
+            durable: false
+          });
+          return;
+        }
+
+        const itemMutated =
+          envelope.op.type === "insert" ? applyResult.status !== "duplicate" : !wasDeletedBefore;
+        if (itemMutated) {
+          anyMutated = true;
+        }
+        nextAcceptedIdentities.set(envelope.opId, identityRecord);
+        newlyAcceptedEntries.push([envelope.opId, identityRecord]);
+        relays.push(envelope);
+      }
+
+      const shouldSave = anyMutated || (Boolean(roomStore) && !roomState.persistedExists);
+      let nextSnapshot = roomState.snapshot;
+      if (shouldSave) {
+        nextSnapshot = candidateDoc.exportSnapshot();
+        const nodeCount = Math.max(0, candidateDoc.nodes.size - 1);
+        const pendingOpCount = candidateDoc.pendingOpsById.size;
+        if (nodeCount + pendingOpCount > maxRoomNodes) {
+          sendError(
+            ws,
+            "ROOM_CAPACITY_EXCEEDED",
+            `Room "${targetRoomId}" exceeds maximum node limit (${maxRoomNodes})`,
+            { opIds: batchOpIds, durable: false }
+          );
+          return;
+        }
+        if (Buffer.byteLength(JSON.stringify(nextSnapshot), "utf8") > maxSnapshotBytes) {
+          sendError(
+            ws,
+            "ROOM_CAPACITY_EXCEEDED",
+            `Room "${targetRoomId}" exceeds maximum persisted snapshot size (${maxSnapshotBytes} bytes)`,
+            { opIds: batchOpIds, durable: false }
+          );
+          return;
+        }
+        if (roomStore) {
+          try {
+            await roomStore.saveRoom(targetRoomId, nextSnapshot);
+          } catch (saveErr) {
+            sendError(
+              ws,
+              "PERSISTENCE_FAILED",
+              `Failed to persist room operation batch: ${saveErr.message}`,
+              { opIds: batchOpIds, durable: false }
+            );
+            return;
+          }
+          roomState.persistedExists = true;
+        }
+        roomState.snapshot = nextSnapshot;
+      }
+
+      for (const [opId, identityRecord] of newlyAcceptedEntries) {
+        roomState.acceptedOpIdentities.set(opId, identityRecord);
+      }
+
+      if (relays.length > 0) {
+        const room = rooms.get(targetRoomId);
+        if (room) {
+          const relayMessage = JSON.stringify({
+            type: "operation_batch",
+            roomId: targetRoomId,
+            envelopes: relays
+          });
+
+          for (const memberWs of room.values()) {
+            if (memberWs === ws) continue;
+            if (memberWs.readyState === WebSocket.OPEN) {
+              memberWs.send(relayMessage);
+            }
+          }
+        }
+      }
+
+      if (ws.readyState === WebSocket.OPEN && connections.has(ws)) {
+        sendJson(ws, {
+          type: "operation_ack",
+          roomId: targetRoomId,
+          opIds: batchOpIds,
+          durable: Boolean(roomStore)
         });
       }
     });
@@ -1189,7 +1515,16 @@ export function createSyncWebSocketServer(options = {}) {
 
     const isSnapshotEnvelope = msg.type === "sync_snapshot" || msg.type === "sync_seed";
     if (!isSnapshotEnvelope && byteLength > maxMessageBytes) {
-      sendError(ws, "PAYLOAD_TOO_LARGE", `Message exceeds max size of ${maxMessageBytes} bytes`);
+      const candidateOpIds = extractCandidateOpIds(msg);
+      sendError(ws, "PAYLOAD_TOO_LARGE", `Message exceeds max size of ${maxMessageBytes} bytes`, {
+        ...(candidateOpIds.length > 0
+          ? {
+              opIds: candidateOpIds,
+              ...(msg.type === "operation" ? { opId: candidateOpIds[0] } : {})
+            }
+          : {}),
+        durable: false
+      });
       return;
     }
 
@@ -1197,6 +1532,8 @@ export function createSyncWebSocketServer(options = {}) {
       handleJoin(ws, msg);
     } else if (msg.type === "operation") {
       handleOperation(ws, msg);
+    } else if (msg.type === "operation_batch") {
+      handleOperationBatch(ws, msg, byteLength);
     } else if (msg.type === "sync_snapshot") {
       handleSyncSnapshot(ws, msg);
     } else if (msg.type === "sync_ack") {
@@ -1306,6 +1643,7 @@ export function createSyncWebSocketServer(options = {}) {
       connections.clear();
       pendingSyncs.clear();
       roomStates.clear();
+      inMemoryRoomBatches.clear();
       joiningSockets.clear();
 
       await new Promise((resolve, reject) => {

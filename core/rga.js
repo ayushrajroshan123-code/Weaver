@@ -47,12 +47,264 @@ export function parseKey(key) {
 }
 
 /**
- * Validates a site identifier string.
+ * Checks whether a value is a valid site identifier (non-empty string without ':').
  * @param {any} s
  * @returns {boolean}
  */
 export function isValidSiteId(s) {
   return typeof s === "string" && s.length > 0 && !s.includes(":");
+}
+
+/**
+ * @typedef {{ counter: number, siteId: string }} NodeId
+ * @typedef {{
+ *   id: NodeId,
+ *   key: string,
+ *   originId: string | null,
+ *   value: string | null,
+ *   deleted: boolean,
+ *   children: RGANode[]
+ * }} RGANode
+ * @typedef {{ type: "insert", id: NodeId, originId: string, value: string }} InsertOperation
+ * @typedef {{ type: "delete", targetId: string }} DeleteOperation
+ * @typedef {{
+ *   version: number,
+ *   counter: number,
+ *   nodes: Array<{ id: NodeId, originId: string, value: string, deleted: boolean }>,
+ *   pendingDeletions: string[],
+ *   pendingOperations: InsertOperation[]
+ * }} RGASnapshot
+ */
+
+/**
+ * @param {any} value
+ * @returns {boolean}
+ */
+function isPositiveSafeInteger(value) {
+  return typeof value === "number" && Number.isSafeInteger(value) && value > 0;
+}
+
+/**
+ * Validates that a value is a string containing exactly one Unicode code point.
+ * @param {any} value
+ * @returns {boolean}
+ */
+function isSingleCodePoint(value) {
+  return typeof value === "string" && Array.from(value).length === 1;
+}
+
+/**
+ * Creates a fresh normalized InsertOperation containing only validated fields.
+ * @param {number} counter
+ * @param {string} siteId
+ * @param {string} originId
+ * @param {string} value
+ * @returns {InsertOperation}
+ */
+function cloneNormalizedInsertOp(counter, siteId, originId, value) {
+  return {
+    type: "insert",
+    id: { counter, siteId },
+    originId,
+    value
+  };
+}
+
+/**
+ * Validates non-ROOT causal origin syntax, siteId, and strict Lamport counter ordering.
+ * Preserves caller-specific error messages via explicit rejection callbacks.
+ * @param {string} originId
+ * @param {number} childCounter
+ * @param {() => never} onInvalidSiteId
+ * @param {(origin: NodeId) => never} onCausalViolation
+ */
+function validateCausalOrigin(originId, childCounter, onInvalidSiteId, onCausalViolation) {
+  if (originId === "ROOT") return;
+  const origin = parseKey(originId);
+  if (!isValidSiteId(origin.siteId)) {
+    onInvalidSiteId();
+  }
+  if (childCounter <= origin.counter) {
+    onCausalViolation(origin);
+  }
+}
+
+/**
+ * Validates the top-level structural snapshot envelope and clock header.
+ * @param {any} snapshot
+ */
+function validateSnapshotHeader(snapshot) {
+  if (!snapshot || typeof snapshot !== "object" || Array.isArray(snapshot)) {
+    throw new TypeError("Malformed snapshot: snapshot must be an object");
+  }
+  if (snapshot.version !== 1) {
+    throw new Error(`Unsupported snapshot version: ${String(snapshot.version)}`);
+  }
+  if (typeof snapshot.counter !== "number" || !Number.isSafeInteger(snapshot.counter) || snapshot.counter < 0) {
+    throw new TypeError("Malformed snapshot: counter must be a non-negative safe integer");
+  }
+  if (!Array.isArray(snapshot.nodes)) {
+    throw new TypeError("Malformed snapshot: nodes must be an array");
+  }
+}
+
+/**
+ * Validates all snapshot node entries, enforces causal invariants and origin presence,
+ * and returns normalized staging records without mutating document state.
+ * @param {any[]} nodesInput
+ * @param {number} maxCounter
+ * @returns {{ validatedNodes: Map<string, any>, normalizedEntries: any[] }}
+ */
+function validateAndNormalizeSnapshotNodes(nodesInput, maxCounter) {
+  const validatedNodes = new Map();
+  const normalizedEntries = [];
+
+  for (const entry of nodesInput) {
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+      throw new TypeError("Malformed snapshot: node entry must be an object");
+    }
+    if (!entry.id || typeof entry.id !== "object" || Array.isArray(entry.id)) {
+      throw new TypeError("Malformed snapshot: node missing id object");
+    }
+    const { counter, siteId } = entry.id;
+    if (!isPositiveSafeInteger(counter)) {
+      throw new TypeError("Malformed snapshot: node counter must be a positive safe integer");
+    }
+    if (!isValidSiteId(siteId)) {
+      throw new Error("Malformed snapshot: invalid node siteId");
+    }
+    if (counter > maxCounter) {
+      throw new Error(`Malformed snapshot: node counter ${counter} exceeds snapshot counter ${maxCounter}`);
+    }
+    if (typeof entry.originId !== "string" || entry.originId.length === 0) {
+      throw new Error("Malformed snapshot: originId must be a non-empty string");
+    }
+    if (!isSingleCodePoint(entry.value)) {
+      throw new TypeError("Malformed snapshot: value must be a single Unicode code point");
+    }
+    if (typeof entry.deleted !== "boolean") {
+      throw new TypeError("Malformed snapshot: deleted must be a boolean");
+    }
+
+    const key = toKey({ counter, siteId });
+    if (validatedNodes.has(key)) {
+      throw new Error(`Malformed snapshot: duplicate node ID ${key}`);
+    }
+    if (entry.originId === key) {
+      throw new Error(`Malformed snapshot: self-referential origin on ${key}`);
+    }
+    validateCausalOrigin(
+      entry.originId,
+      counter,
+      () => {
+        throw new Error(`Malformed snapshot: invalid origin siteId on ${key}`);
+      },
+      () => {
+        throw new Error(`Malformed snapshot: causal counter violation on ${key}`);
+      }
+    );
+
+    const normalized = {
+      key,
+      id: { counter, siteId },
+      originId: entry.originId,
+      value: entry.value,
+      deleted: entry.deleted
+    };
+    validatedNodes.set(key, normalized);
+    normalizedEntries.push(normalized);
+  }
+
+  for (const entry of normalizedEntries) {
+    if (entry.originId !== "ROOT" && !validatedNodes.has(entry.originId)) {
+      throw new Error(`Malformed snapshot: missing origin ${entry.originId} for node ${entry.key}`);
+    }
+  }
+
+  return { validatedNodes, normalizedEntries };
+}
+
+/**
+ * Validates pending deletion target keys and filters out keys already integrated in the snapshot.
+ * @param {any} pendingDeletionsInput
+ * @param {Map<string, any>} validatedNodes
+ * @returns {string[]}
+ */
+function validateSnapshotPendingDeletions(pendingDeletionsInput, validatedNodes) {
+  const input = pendingDeletionsInput ?? [];
+  if (!Array.isArray(input)) {
+    throw new TypeError("Malformed snapshot: pendingDeletions must be an array");
+  }
+  const validatedPendingDeletions = [];
+  for (const targetId of input) {
+    if (typeof targetId !== "string" || targetId === "ROOT") {
+      throw new Error("Malformed snapshot: invalid pendingDeletion targetId");
+    }
+    const parsed = parseKey(targetId);
+    if (!isValidSiteId(parsed.siteId)) {
+      throw new Error("Malformed snapshot: invalid pendingDeletion siteId");
+    }
+    if (!validatedNodes.has(targetId)) {
+      validatedPendingDeletions.push(targetId);
+    }
+  }
+  return validatedPendingDeletions;
+}
+
+/**
+ * Validates and clones pending insert operations, ensuring none duplicate nodes or
+ * depend on origins already integrated in validatedNodes.
+ * @param {any} pendingOpsInput
+ * @param {number} maxCounter
+ * @param {Map<string, any>} validatedNodes
+ * @returns {Map<string, InsertOperation>}
+ */
+function validateSnapshotPendingOperations(pendingOpsInput, maxCounter, validatedNodes) {
+  const input = pendingOpsInput ?? [];
+  if (!Array.isArray(input)) {
+    throw new TypeError("Malformed snapshot: pendingOperations must be an array");
+  }
+  const validatedPendingOps = new Map();
+  for (const op of input) {
+    if (!op || typeof op !== "object" || op.type !== "insert" || !op.id || typeof op.id !== "object") {
+      throw new TypeError("Malformed snapshot: invalid pendingOperation");
+    }
+    const { counter, siteId } = op.id;
+    if (!isPositiveSafeInteger(counter) || counter > maxCounter) {
+      throw new TypeError("Malformed snapshot: invalid pendingOperation counter");
+    }
+    if (!isValidSiteId(siteId)) {
+      throw new Error("Malformed snapshot: invalid pendingOperation siteId");
+    }
+    if (typeof op.originId !== "string" || op.originId.length === 0) {
+      throw new Error("Malformed snapshot: invalid pendingOperation originId");
+    }
+    if (!isSingleCodePoint(op.value)) {
+      throw new TypeError("Malformed snapshot: invalid pendingOperation value");
+    }
+    const key = toKey({ counter, siteId });
+    if (op.originId === key) {
+      throw new Error("Malformed snapshot: self-referential pendingOperation");
+    }
+    validateCausalOrigin(
+      op.originId,
+      counter,
+      () => {
+        throw new Error("Malformed snapshot: causal violation in pendingOperation");
+      },
+      () => {
+        throw new Error("Malformed snapshot: causal violation in pendingOperation");
+      }
+    );
+    if (validatedNodes.has(key) || validatedPendingOps.has(key)) {
+      throw new Error(`Malformed snapshot: duplicate pendingOperation ID ${key}`);
+    }
+    if (op.originId === "ROOT" || validatedNodes.has(op.originId)) {
+      throw new Error(`Malformed snapshot: pendingOperation ${key} has already-present origin ${op.originId}`);
+    }
+    validatedPendingOps.set(key, cloneNormalizedInsertOp(counter, siteId, op.originId, op.value));
+  }
+  return validatedPendingOps;
 }
 
 /**
@@ -83,13 +335,13 @@ export class RGADocument {
       children: []
     };
 
-    /** @type {Map<string, any>} */
+    /** @type {Map<string, RGANode>} */
     this.nodes = new Map([["ROOT", this.root]]);
 
-    /** @type {Map<string, Array<any>>} Map of originId -> Array of waiting InsertOperations */
+    /** @type {Map<string, InsertOperation[]>} Map of originId -> Array of waiting InsertOperations */
     this.pendingByOrigin = new Map();
 
-    /** @type {Map<string, any>} Map of nodeKey -> InsertOperation for all pending operations */
+    /** @type {Map<string, InsertOperation>} Map of nodeKey -> InsertOperation for all pending operations */
     this.pendingOpsById = new Map();
 
     /** @type {Set<string>} Set of targetIds deleted before arrival */
@@ -117,13 +369,9 @@ export class RGADocument {
    * @returns {{ origins: number, operations: number, deletions: number }}
    */
   getPendingCount() {
-    let opCount = 0;
-    for (const ops of this.pendingByOrigin.values()) {
-      opCount += ops.length;
-    }
     return {
       origins: this.pendingByOrigin.size,
-      operations: opCount,
+      operations: this.pendingOpsById.size,
       deletions: this.pendingDeletions.size
     };
   }
@@ -233,162 +481,26 @@ export class RGADocument {
       throw new Error("Cannot import snapshot into a non-empty document");
     }
 
-    if (!snapshot || typeof snapshot !== "object" || Array.isArray(snapshot)) {
-      throw new TypeError("Malformed snapshot: snapshot must be an object");
-    }
-    if (snapshot.version !== 1) {
-      throw new Error(`Unsupported snapshot version: ${String(snapshot.version)}`);
-    }
-    if (typeof snapshot.counter !== "number" || !Number.isSafeInteger(snapshot.counter) || snapshot.counter < 0) {
-      throw new TypeError("Malformed snapshot: counter must be a non-negative safe integer");
-    }
-    if (!Array.isArray(snapshot.nodes)) {
-      throw new TypeError("Malformed snapshot: nodes must be an array");
-    }
-
-    const validatedNodes = new Map();
-    const sortedEntries = [];
-
-    for (const entry of snapshot.nodes) {
-      if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
-        throw new TypeError("Malformed snapshot: node entry must be an object");
-      }
-      if (!entry.id || typeof entry.id !== "object" || Array.isArray(entry.id)) {
-        throw new TypeError("Malformed snapshot: node missing id object");
-      }
-      const { counter, siteId } = entry.id;
-      if (typeof counter !== "number" || !Number.isSafeInteger(counter) || counter <= 0) {
-        throw new TypeError("Malformed snapshot: node counter must be a positive safe integer");
-      }
-      if (!isValidSiteId(siteId)) {
-        throw new Error("Malformed snapshot: invalid node siteId");
-      }
-      if (counter > snapshot.counter) {
-        throw new Error(`Malformed snapshot: node counter ${counter} exceeds snapshot counter ${snapshot.counter}`);
-      }
-      if (typeof entry.originId !== "string" || entry.originId.length === 0) {
-        throw new Error("Malformed snapshot: originId must be a non-empty string");
-      }
-      if (typeof entry.value !== "string" || Array.from(entry.value).length !== 1) {
-        throw new TypeError("Malformed snapshot: value must be a single Unicode code point");
-      }
-      if (typeof entry.deleted !== "boolean") {
-        throw new TypeError("Malformed snapshot: deleted must be a boolean");
-      }
-
-      const key = `${counter}:${siteId}`;
-      if (validatedNodes.has(key)) {
-        throw new Error(`Malformed snapshot: duplicate node ID ${key}`);
-      }
-      if (entry.originId === key) {
-        throw new Error(`Malformed snapshot: self-referential origin on ${key}`);
-      }
-      if (entry.originId !== "ROOT") {
-        const originObj = parseKey(entry.originId);
-        if (!isValidSiteId(originObj.siteId)) {
-          throw new Error(`Malformed snapshot: invalid origin siteId on ${key}`);
-        }
-        if (counter <= originObj.counter) {
-          throw new Error(`Malformed snapshot: causal counter violation on ${key}`);
-        }
-      }
-
-      const normalized = {
-        key,
-        id: { counter, siteId },
-        originId: entry.originId,
-        value: entry.value,
-        deleted: entry.deleted
-      };
-      validatedNodes.set(key, normalized);
-      sortedEntries.push(normalized);
-    }
-
-    for (const entry of sortedEntries) {
-      if (entry.originId !== "ROOT" && !validatedNodes.has(entry.originId)) {
-        throw new Error(`Malformed snapshot: missing origin ${entry.originId} for node ${entry.key}`);
-      }
-    }
-
-    const pendingDeletionsInput = snapshot.pendingDeletions ?? [];
-    if (!Array.isArray(pendingDeletionsInput)) {
-      throw new TypeError("Malformed snapshot: pendingDeletions must be an array");
-    }
-    const validatedPendingDeletions = [];
-    for (const targetId of pendingDeletionsInput) {
-      if (typeof targetId !== "string" || targetId === "ROOT") {
-        throw new Error("Malformed snapshot: invalid pendingDeletion targetId");
-      }
-      const parsed = parseKey(targetId);
-      if (!isValidSiteId(parsed.siteId)) {
-        throw new Error("Malformed snapshot: invalid pendingDeletion siteId");
-      }
-      if (!validatedNodes.has(targetId)) {
-        validatedPendingDeletions.push(targetId);
-      }
-    }
-
-    const pendingOpsInput = snapshot.pendingOperations ?? [];
-    if (!Array.isArray(pendingOpsInput)) {
-      throw new TypeError("Malformed snapshot: pendingOperations must be an array");
-    }
-    const validatedPendingOps = new Map();
-    for (const op of pendingOpsInput) {
-      if (!op || typeof op !== "object" || op.type !== "insert" || !op.id || typeof op.id !== "object") {
-        throw new TypeError("Malformed snapshot: invalid pendingOperation");
-      }
-      const { counter, siteId } = op.id;
-      if (typeof counter !== "number" || !Number.isSafeInteger(counter) || counter <= 0 || counter > snapshot.counter) {
-        throw new TypeError("Malformed snapshot: invalid pendingOperation counter");
-      }
-      if (!isValidSiteId(siteId)) {
-        throw new Error("Malformed snapshot: invalid pendingOperation siteId");
-      }
-      if (typeof op.originId !== "string" || op.originId.length === 0) {
-        throw new Error("Malformed snapshot: invalid pendingOperation originId");
-      }
-      if (typeof op.value !== "string" || Array.from(op.value).length !== 1) {
-        throw new TypeError("Malformed snapshot: invalid pendingOperation value");
-      }
-      const key = `${counter}:${siteId}`;
-      if (op.originId === key) {
-        throw new Error("Malformed snapshot: self-referential pendingOperation");
-      }
-      if (op.originId !== "ROOT") {
-        const originObj = parseKey(op.originId);
-        if (!isValidSiteId(originObj.siteId) || counter <= originObj.counter) {
-          throw new Error("Malformed snapshot: causal violation in pendingOperation");
-        }
-      }
-      if (validatedNodes.has(key) || validatedPendingOps.has(key)) {
-        throw new Error(`Malformed snapshot: duplicate pendingOperation ID ${key}`);
-      }
-      if (op.originId === "ROOT" || validatedNodes.has(op.originId)) {
-        throw new Error(`Malformed snapshot: pendingOperation ${key} has already-present origin ${op.originId}`);
-      }
-      validatedPendingOps.set(key, {
-        type: "insert",
-        id: { counter, siteId },
-        originId: op.originId,
-        value: op.value
-      });
-    }
+    validateSnapshotHeader(snapshot);
+    const { validatedNodes, normalizedEntries } = validateAndNormalizeSnapshotNodes(
+      snapshot.nodes,
+      snapshot.counter
+    );
+    const validatedPendingDeletions = validateSnapshotPendingDeletions(
+      snapshot.pendingDeletions,
+      validatedNodes
+    );
+    const validatedPendingOps = validateSnapshotPendingOperations(
+      snapshot.pendingOperations,
+      snapshot.counter,
+      validatedNodes
+    );
 
     // Commit atomically: ascending counter order guarantees parents integrate before children
-    sortedEntries.sort((a, b) => a.id.counter - b.id.counter);
+    normalizedEntries.sort((a, b) => a.id.counter - b.id.counter);
 
-    for (const entry of sortedEntries) {
-      const node = {
-        id: { counter: entry.id.counter, siteId: entry.id.siteId },
-        key: entry.key,
-        originId: entry.originId,
-        value: entry.value,
-        deleted: entry.deleted,
-        children: []
-      };
-      this.nodes.set(entry.key, node);
-      const parentNode = this.nodes.get(entry.originId);
-      this._insertChildSorted(parentNode, node);
+    for (const entry of normalizedEntries) {
+      this._attachNode(entry);
     }
 
     for (const targetId of validatedPendingDeletions) {
@@ -396,11 +508,7 @@ export class RGADocument {
     }
 
     for (const [key, op] of validatedPendingOps) {
-      this.pendingOpsById.set(key, op);
-      if (!this.pendingByOrigin.has(op.originId)) {
-        this.pendingByOrigin.set(op.originId, []);
-      }
-      this.pendingByOrigin.get(op.originId).push(op);
+      this._enqueuePendingInsert(key, op);
     }
 
     this.counter = snapshot.counter;
@@ -410,7 +518,7 @@ export class RGADocument {
    * Inserts text at the specified 0-based visible index.
    * @param {number} index
    * @param {string} text
-   * @returns {Array<{ type: "insert", id: { counter: number, siteId: string }, originId: string, value: string }>}
+   * @returns {InsertOperation[]}
    */
   insert(index, text) {
     if (!Number.isInteger(index)) {
@@ -436,27 +544,16 @@ export class RGADocument {
     for (const cp of Array.from(text)) {
       this.counter += 1;
       const id = { counter: this.counter, siteId: this.siteId };
-      const key = `${id.counter}:${id.siteId}`;
+      const key = toKey(id);
 
-      const op = {
-        type: "insert",
-        id,
-        originId: currentOriginId,
-        value: cp
-      };
-
-      const node = {
+      const op = cloneNormalizedInsertOp(this.counter, this.siteId, currentOriginId, cp);
+      this._attachNode({
         id,
         key,
         originId: currentOriginId,
         value: cp,
-        deleted: false,
-        children: []
-      };
-
-      this.nodes.set(key, node);
-      const parentNode = this.nodes.get(currentOriginId);
-      this._insertChildSorted(parentNode, node);
+        deleted: false
+      });
 
       generatedOps.push(op);
       currentOriginId = key; // Chain subsequent character to this node
@@ -466,9 +563,9 @@ export class RGADocument {
   }
 
   /**
-   * Deletes the visible character at the specified 0-based index.
+   * Deletes the visible character (single Unicode code point) at the specified 0-based index.
    * @param {number} index
-   * @returns {{ type: "delete", targetId: string }}
+   * @returns {DeleteOperation}
    */
   delete(index) {
     if (!Number.isInteger(index)) {
@@ -521,23 +618,24 @@ export class RGADocument {
     if (!op.id || typeof op.id !== "object") {
       throw new TypeError("Malformed operation: missing id object");
     }
-    if (typeof op.id.counter !== "number" || !Number.isSafeInteger(op.id.counter) || op.id.counter <= 0) {
+    const { counter, siteId } = op.id;
+    if (!isPositiveSafeInteger(counter)) {
       throw new TypeError("Counter must be a positive safe integer");
     }
-    if (typeof op.id.siteId !== "string") {
+    if (typeof siteId !== "string") {
       throw new TypeError("siteId must be a string");
     }
-    if (!isValidSiteId(op.id.siteId)) {
+    if (!isValidSiteId(siteId)) {
       throw new Error("Invalid siteId: cannot be empty or contain ':'");
     }
     if (typeof op.originId !== "string" || op.originId.length === 0) {
       throw new Error("originId must be a non-empty string");
     }
-    if (typeof op.value !== "string" || Array.from(op.value).length !== 1) {
+    if (!isSingleCodePoint(op.value)) {
       throw new TypeError("value must be a single Unicode code point");
     }
 
-    const nodeKey = `${op.id.counter}:${op.id.siteId}`;
+    const nodeKey = toKey({ counter, siteId });
 
     if (op.originId === nodeKey) {
       throw new Error("Self-referential origin: node cannot be its own parent");
@@ -554,33 +652,32 @@ export class RGADocument {
     }
 
     // Causal counter validation against non-ROOT origin
-    if (op.originId !== "ROOT") {
-      const originIdObj = parseKey(op.originId);
-      if (!isValidSiteId(originIdObj.siteId)) {
+    validateCausalOrigin(
+      op.originId,
+      counter,
+      () => {
         throw new Error(`Invalid siteId in originId: "${op.originId}"`);
-      }
-      if (op.id.counter <= originIdObj.counter) {
+      },
+      (origin) => {
         throw new Error(
-          `Causal counter violation: child counter ${op.id.counter} must be strictly greater than origin counter ${originIdObj.counter}`
+          `Causal counter violation: child counter ${counter} must be strictly greater than origin counter ${origin.counter}`
         );
       }
-    }
+    );
 
     // Lamport clock synchronization on valid insertion
-    this.counter = Math.max(this.counter, op.id.counter);
+    this.counter = Math.max(this.counter, counter);
 
-    // If origin is not yet present, buffer the operation
-    if (!this.nodes.has(op.originId)) {
-      this.pendingOpsById.set(nodeKey, op);
-      if (!this.pendingByOrigin.has(op.originId)) {
-        this.pendingByOrigin.set(op.originId, []);
-      }
-      this.pendingByOrigin.get(op.originId).push(op);
+    const normalizedOp = cloneNormalizedInsertOp(counter, siteId, op.originId, op.value);
+
+    // If origin is not yet present, buffer a normalized copy isolated from caller mutations
+    if (!this.nodes.has(normalizedOp.originId)) {
+      this._enqueuePendingInsert(nodeKey, normalizedOp);
       return { applied: false, status: "buffered" };
     }
 
     // Origin is present: integrate node and resolve any dependent operations iteratively
-    this._integrateInsert(op);
+    this._integrateInsert(normalizedOp);
     this._resolvePendingIterative(nodeKey);
 
     return { applied: true, status: "applied" };
@@ -613,46 +710,76 @@ export class RGADocument {
   }
 
   /**
+   * Registers a normalized pending insert operation in both lookup structures.
+   * @private
+   * @param {string} nodeKey
+   * @param {InsertOperation} normalizedOp
+   */
+  _enqueuePendingInsert(nodeKey, normalizedOp) {
+    this.pendingOpsById.set(nodeKey, normalizedOp);
+    if (!this.pendingByOrigin.has(normalizedOp.originId)) {
+      this.pendingByOrigin.set(normalizedOp.originId, []);
+    }
+    this.pendingByOrigin.get(normalizedOp.originId).push(normalizedOp);
+  }
+
+  /**
+   * Creates an RGANode, indexes it in this.nodes, and inserts it into its parent's sorted children.
+   * @private
+   * @param {{ id: NodeId, key: string, originId: string, value: string, deleted: boolean }} entry
+   */
+  _attachNode(entry) {
+    const node = {
+      id: { counter: entry.id.counter, siteId: entry.id.siteId },
+      key: entry.key,
+      originId: entry.originId,
+      value: entry.value,
+      deleted: entry.deleted,
+      children: []
+    };
+    this.nodes.set(entry.key, node);
+    const parentNode = this.nodes.get(entry.originId);
+    this._insertChildSorted(parentNode, node);
+  }
+
+  /**
    * Integrates a valid insert operation into the tree.
    * @private
+   * @param {InsertOperation} op
    */
   _integrateInsert(op) {
-    const nodeKey = `${op.id.counter}:${op.id.siteId}`;
+    const nodeKey = toKey(op.id);
 
     const isDeleted = this.pendingDeletions.has(nodeKey);
     if (isDeleted) {
       this.pendingDeletions.delete(nodeKey);
     }
 
-    const node = {
-      id: { counter: op.id.counter, siteId: op.id.siteId },
+    this._attachNode({
+      id: op.id,
       key: nodeKey,
       originId: op.originId,
       value: op.value,
-      deleted: isDeleted,
-      children: []
-    };
-
-    this.nodes.set(nodeKey, node);
-    const parentNode = this.nodes.get(op.originId);
-    this._insertChildSorted(parentNode, node);
+      deleted: isDeleted
+    });
   }
 
   /**
-   * Iteratively unbuffers dependent operations in a worklist queue.
+   * Iteratively unbuffers dependent operations in a FIFO worklist queue.
    * @private
    */
   _resolvePendingIterative(startKey) {
     const queue = [startKey];
-    while (queue.length > 0) {
-      const parentKey = queue.shift();
+    let head = 0;
+    while (head < queue.length) {
+      const parentKey = queue[head++];
       const waitingOps = this.pendingByOrigin.get(parentKey);
       if (!waitingOps || waitingOps.length === 0) continue;
 
       this.pendingByOrigin.delete(parentKey);
 
       for (const op of waitingOps) {
-        const childKey = `${op.id.counter}:${op.id.siteId}`;
+        const childKey = toKey(op.id);
         this.pendingOpsById.delete(childKey);
         this._integrateInsert(op);
         queue.push(childKey);

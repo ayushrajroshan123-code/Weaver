@@ -469,6 +469,48 @@ describe("Category D: Dependency Buffering & Unbuffering", () => {
       /Conflicting duplicate ID/
     );
   });
+
+  test("D.7: should isolate buffered insertion from caller mutations after buffering", () => {
+    const doc = new RGADocument("site1");
+    const bufferedOp = {
+      type: "insert",
+      id: { counter: 2, siteId: "site2" },
+      originId: "1:site2",
+      value: "B"
+    };
+
+    const bufferedRes = doc.applyRemote(bufferedOp);
+    assert.deepStrictEqual(bufferedRes, { applied: false, status: "buffered" });
+    assert.deepStrictEqual(doc.getPendingCount(), { origins: 1, operations: 1, deletions: 0 });
+
+    // Mutate caller-owned operation and nested id after buffering
+    bufferedOp.id.counter = 999;
+    bufferedOp.id.siteId = "mutated";
+    bufferedOp.originId = "ROOT";
+    bufferedOp.value = "Z";
+
+    const snapshot = doc.exportSnapshot();
+    assert.deepStrictEqual(snapshot.pendingOperations, [
+      {
+        type: "insert",
+        id: { counter: 2, siteId: "site2" },
+        originId: "1:site2",
+        value: "B"
+      }
+    ]);
+
+    const parentRes = doc.applyRemote({
+      type: "insert",
+      id: { counter: 1, siteId: "site2" },
+      originId: "ROOT",
+      value: "A"
+    });
+    assert.deepStrictEqual(parentRes, { applied: true, status: "applied" });
+    assert.strictEqual(doc.getText(), "AB");
+    assert.strictEqual(doc.getNode("2:site2")?.originId, "1:site2");
+    assert.strictEqual(doc.getNode("2:site2")?.value, "B");
+    assert.deepStrictEqual(doc.getPendingCount(), { origins: 0, operations: 0, deletions: 0 });
+  });
 });
 
 // ============================================================================

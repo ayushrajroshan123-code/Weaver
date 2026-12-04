@@ -266,6 +266,7 @@ export class DocumentAutosaveController {
     if (flags.content) {
       return this._store.updateContent(this.docId, {
         snapshot: payload.snapshot,
+        ...(payload.replication !== undefined ? { replication: payload.replication } : {}),
         title: payload.title,
         roomId: payload.roomId
       });
