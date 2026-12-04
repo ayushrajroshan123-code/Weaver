@@ -487,3 +487,51 @@ export function describeCollaborationStatus({
       };
   }
 }
+
+/**
+ * Resolves the default WebSocket endpoint URL.
+ * Uses explicit `VITE_WS_URL` when configured. Only falls back to port 8080 on
+ * local development/loopback origins so production builds never silently
+ * target an invalid `wss://<frontend-host>:8080` endpoint.
+ *
+ * @param {{
+ *   env?: { VITE_WS_URL?: string, PROD?: boolean },
+ *   location?: { hostname?: string, protocol?: string }
+ * }} [options]
+ * @returns {string}
+ */
+export function resolveDefaultWsUrl({
+  env = {},
+  location = globalThis.window?.location
+} = {}) {
+  const rawHost = typeof location?.hostname === "string" ? location.hostname.trim() : "";
+  const isLoopback =
+    rawHost === "" || rawHost === "localhost" || rawHost === "127.0.0.1" || rawHost === "::1";
+  const isHttps = location?.protocol === "https:";
+  const requireWss = isHttps || (env?.PROD === true && !isLoopback);
+
+  const configured = typeof env?.VITE_WS_URL === "string" ? env.VITE_WS_URL.trim() : "";
+  if (configured.length > 0) {
+    let parsedUrl;
+    try {
+      parsedUrl = new URL(configured);
+    } catch {
+      return "";
+    }
+    if (parsedUrl.protocol !== "ws:" && parsedUrl.protocol !== "wss:") {
+      return "";
+    }
+    if (requireWss && parsedUrl.protocol !== "wss:") {
+      return "";
+    }
+    return configured;
+  }
+
+  if (env?.PROD === true && !isLoopback) {
+    return "";
+  }
+
+  const host = !rawHost || rawHost === "localhost" ? "127.0.0.1" : rawHost;
+  const protocol = isHttps ? "wss:" : "ws:";
+  return `${protocol}//${host}:8080`;
+}

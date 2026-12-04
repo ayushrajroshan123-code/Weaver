@@ -1,0 +1,40 @@
+services:
+  - type: web
+    name: weaver-sync-server
+    runtime: node
+    plan: free
+    numInstances: 1
+    buildCommand: npm ci --omit=dev
+    startCommand: node server/start.js
+    healthCheckPath: /readyz
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: HOST
+        value: 0.0.0.0
+      - key: SYNC_STORAGE
+        value: postgres
+      - key: SYNC_TRUST_PROXY_HOPS
+        value: "1"
+      - key: SYNC_MAX_ROOMS
+        value: "200"
+      - key: SYNC_MAX_CONNECTIONS
+        value: "200"
+      - key: SYNC_MAX_CONNECTIONS_PER_IP
+        value: "20"
+      - key: SYNC_MAX_CLIENTS_PER_ROOM
+        value: "32"
+      - key: SYNC_MAX_PERSISTED_ROOMS
+        value: "250"
+      - key: SYNC_RATE_LIMIT_WINDOW_MS
+        value: "1000"
+      - key: SYNC_RATE_LIMIT_MAX
+        value: "120"
+      - key: SYNC_RATE_LIMIT_STRIKES
+        value: "5"
+      - key: SYNC_HEARTBEAT_INTERVAL_MS
+        value: "25000"
+      - key: DATABASE_URL
+        sync: false
+      - key: ALLOWED_ORIGINS
+        sync: false

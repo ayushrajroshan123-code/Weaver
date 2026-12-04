@@ -20,8 +20,19 @@ export const MAX_TITLE_LENGTH = 200;
 let fallbackIdSeq = 0;
 
 function randomHex(length) {
+  if (typeof globalThis.crypto?.getRandomValues === "function") {
+    const bytes = new Uint8Array(Math.ceil(length / 2));
+    globalThis.crypto.getRandomValues(bytes);
+    return Array.from(bytes, (b) => b.toString(16).padStart(2, "0"))
+      .join("")
+      .slice(0, length);
+  }
   if (typeof globalThis.crypto?.randomUUID === "function") {
-    return globalThis.crypto.randomUUID().replace(/-/g, "").slice(0, length);
+    let out = "";
+    while (out.length < length) {
+      out += globalThis.crypto.randomUUID().replace(/-/g, "");
+    }
+    return out.slice(0, length);
   }
   fallbackIdSeq += 1;
   const raw = `${Date.now().toString(16)}${fallbackIdSeq.toString(16)}${Math.random().toString(16).slice(2)}`;
@@ -41,12 +52,21 @@ export function generateDocumentId() {
 }
 
 /**
- * Generates a unique collaboration room identifier compatible with Weaver's relay server.
- * Separate from document `id` while preserving a stable 1:1 mapping on the document record.
+ * Generates a unique collaboration room identifier using 16 cryptographically
+ * random bytes (128 random bits) from `crypto.getRandomValues()`, encoded as
+ * `room-<32 lowercase hex chars>`, preserving compatibility with existing
+ * locally stored rooms and the relay server.
+ *
  * @returns {string}
  */
 export function generateDocumentRoomId() {
-  return `room-${randomHex(16)}`;
+  if (typeof globalThis.crypto?.getRandomValues === "function") {
+    const bytes = new Uint8Array(16);
+    globalThis.crypto.getRandomValues(bytes);
+    const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+    return `room-${hex}`;
+  }
+  return `room-${randomHex(32)}`;
 }
 
 /**

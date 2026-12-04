@@ -9,7 +9,8 @@ import {
   buildRoomInviteUrl,
   parseInviteRoomFromUrl,
   copyTextToClipboard,
-  describeCollaborationStatus
+  describeCollaborationStatus,
+  resolveDefaultWsUrl
 } from "../collaboration.js";
 
 function generateSiteId() {
@@ -20,13 +21,10 @@ function generateSiteId() {
 }
 
 function getDefaultWsUrl() {
-  if (import.meta.env?.VITE_WS_URL) {
-    return import.meta.env.VITE_WS_URL;
-  }
-  const rawHost = window.location.hostname || "127.0.0.1";
-  const host = rawHost === "localhost" ? "127.0.0.1" : rawHost;
-  const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
-  return `${protocol}//${host}:8080`;
+  return resolveDefaultWsUrl({
+    env: import.meta.env ?? {},
+    location: window.location
+  });
 }
 
 function clearInviteQueryParam() {
@@ -287,7 +285,22 @@ export function createCollaborationUiController({
 
     if (!url || !siteId || !isValidDocumentRoomId(roomId)) {
       if (isManual) setConnectionPanelOpen(true);
-      setCollabPhase("error", { detail: "Server URL, Room ID, and Site ID are required." });
+      const detail =
+        !url && import.meta.env?.PROD
+          ? "WebSocket Server URL is not configured for this production build (set a wss:// VITE_WS_URL). Enter a wss:// server URL."
+          : "Server URL, Room ID, and Site ID are required.";
+      setCollabPhase("error", { detail });
+      setConnectionControlsState({
+        inputsDisabled: false,
+        canConnect: true,
+        canDisconnect: false,
+        canEdit: true
+      });
+      return;
+    }
+    if (window.location.protocol === "https:" && /^ws:\/\//i.test(url)) {
+      if (isManual) setConnectionPanelOpen(true);
+      setCollabPhase("error", { detail: "HTTPS pages require a secure wss:// WebSocket Server URL." });
       setConnectionControlsState({
         inputsDisabled: false,
         canConnect: true,

@@ -142,9 +142,10 @@ Browser persistence and server persistence solve different problems. The browser
 
 **Server**
 
-- The standard server entry point enables a file-backed room store under `data/rooms`.
-- Room snapshots are written using a temporary-file, fsync and rename strategy.
+- When `SYNC_STORAGE=file` (or `DATABASE_URL` is unset in local development), the standard server entry point persists room snapshots atomically under `data/rooms` using temporary files, `fsync` and rename.
+- When `SYNC_STORAGE=postgres` (or `DATABASE_URL` is configured), room snapshots persist losslessly as `BYTEA` in PostgreSQL with `BIGINT` optimistic concurrency and bounded persisted-room/byte quotas (`node server/migrate.js` applies versioned SQL migrations).
 - Programmatic server use without a room store operates in memory.
+- HTTP endpoints `/healthz` (liveness) and `/readyz` (storage readiness) support container health checks alongside reverse-proxy IP and heartbeat hardening.
 
 Neither browser storage nor file-backed persistence eliminates every possible data-loss scenario.
 
@@ -210,6 +211,7 @@ Do not use Weaver to store sensitive information or expose it as a public collab
 | Server | Node.js |
 | Transport | WebSocket |
 | Synchronization | Custom RGA CRDT |
+| Server persistence | PostgreSQL (`pg`) or file-backed room store |
 | Browser persistence | IndexedDB and localStorage |
 | Testing | Node.js test runner |
 
@@ -220,12 +222,20 @@ Do not use Weaver to store sensitive information or expose it as a public collab
 
 | Variable | Purpose |
 | --- | --- |
-| `HOST` | Server bind address; defaults to `127.0.0.1` |
+| `HOST` | Server bind address; defaults to `127.0.0.1` (`0.0.0.0` on Render) |
 | `PORT` | Server port; defaults to `8080` |
+| `SYNC_STORAGE` | Room store backend (`file`, `postgres` or `memory`) |
+| `DATABASE_URL` | PostgreSQL connection string for `SYNC_STORAGE=postgres` (backend only) |
+| `DATABASE_URL_UNPOOLED` | Direct unpooled PostgreSQL connection string preferred by `node server/migrate.js` |
 | `SYNC_DATA_DIR` | File-backed room snapshot directory; defaults to `data/rooms` in the standard entry point |
-| `ALLOWED_ORIGINS` | WebSocket origin allowlist |
-| `VITE_WS_URL` | Frontend WebSocket endpoint override |
+| `ALLOWED_ORIGINS` | Exact HTTP/HTTPS WebSocket origin allowlist |
+| `SYNC_TRUST_PROXY_HOPS` | Reverse-proxy hop count for `X-Forwarded-For` (`0` locally, `1` behind Render LB) |
+| `SYNC_MAX_PERSISTED_ROOMS` | Maximum persisted rooms enforced atomically on creation (PostgreSQL) |
+| `SYNC_MAX_PERSISTED_BYTES` | Maximum cumulative persisted snapshot bytes enforced atomically across creates and updates |
+| `VITE_WS_URL` | Frontend WebSocket endpoint (`wss://` required for HTTPS production builds) |
 | `NODE_ENV` | Runtime environment; production requires explicit allowed origins |
+
+See [.env.example](.env.example), [render.yaml](render.yaml) and [vercel.json](vercel.json) for deployment templates. Run `node server/migrate.js` before starting a PostgreSQL-backed server.
 
 Example using an alternate server port:
 

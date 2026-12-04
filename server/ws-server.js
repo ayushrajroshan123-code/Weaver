@@ -7,9 +7,12 @@
  * and server restarts without falsifying durability acknowledgements.
  */
 
+import http from "node:http";
+import net from "node:net";
 import { WebSocketServer, WebSocket } from "ws";
 import { RGADocument, parseKey, isValidSiteId as isValidRgaSiteId } from "../core/rga.js";
 import { createFileRoomStore } from "./room-store.js";
+import { createPostgresRoomStore, DEFAULT_PG_MAX_PERSISTED_ROOMS } from "./pg-room-store.js";
 
 const DEFAULT_MAX_MESSAGE_BYTES = 65536;
 const DEFAULT_MAX_SNAPSHOT_BYTES = 1048576;
@@ -21,9 +24,64 @@ const DEFAULT_MAX_CLIENTS_PER_ROOM = 64;
 const DEFAULT_MAX_ROOM_NODES = 50000;
 const DEFAULT_RATE_LIMIT_WINDOW_MS = 1000;
 const DEFAULT_RATE_LIMIT_MAX_MESSAGES = 2000;
+const DEFAULT_RATE_LIMIT_STRIKES = 5;
+const DEFAULT_MAX_CONNECTIONS_PER_IP = 25;
+const DEFAULT_CONN_RATE_WINDOW_MS = 60000;
+const DEFAULT_CONN_RATE_MAX = 60;
+const DEFAULT_HEARTBEAT_INTERVAL_MS = 25000;
+const DEFAULT_HEALTH_CHECK_TIMEOUT_MS = 5000;
 const MAX_ID_LENGTH = 128;
 const MAX_OP_ID_LENGTH = 256;
 const SERVER_SNAPSHOT_SITE_ID = "__server__";
+
+function normalizeIpString(rawIp) {
+  if (typeof rawIp !== "string") return "";
+  let trimmed = rawIp.trim();
+  if (!trimmed) return "";
+  if (trimmed.startsWith("[") && trimmed.endsWith("]")) {
+    trimmed = trimmed.slice(1, -1);
+  }
+  const normalized = trimmed.startsWith("::ffff:") ? trimmed.slice(7) : trimmed;
+  return net.isIP(normalized) !== 0 ? normalized : "";
+}
+
+/**
+ * Extracts client IP safely behind reverse proxies (such as Render) without
+ * trusting arbitrary leftmost client-injected `X-Forwarded-For` values or
+ * malformed header tokens.
+ * When `trustProxyHops === 0`, forwarded headers are ignored completely.
+ *
+ * @param {any} req
+ * @param {{ trustProxyHops?: number }} [opts]
+ * @returns {string}
+ */
+export function resolveClientIp(req, { trustProxyHops = 0 } = {}) {
+  const remoteIp = normalizeIpString(req?.socket?.remoteAddress || req?.connection?.remoteAddress || "");
+  if (!Number.isInteger(trustProxyHops) || trustProxyHops <= 0) {
+    return remoteIp || "unknown";
+  }
+
+  const rawXff = req?.headers?.["x-forwarded-for"];
+  const rawJoined =
+    typeof rawXff === "string"
+      ? rawXff
+      : Array.isArray(rawXff)
+        ? rawXff.map((entry) => String(entry)).join(",")
+        : "";
+
+  if (!rawJoined || rawJoined.length > 2048) {
+    return remoteIp || "unknown";
+  }
+
+  const xffSlots = rawJoined.split(",").map((part) => normalizeIpString(part));
+  const chain = remoteIp ? [...xffSlots, remoteIp] : xffSlots;
+  if (chain.length === 0) {
+    return remoteIp || "unknown";
+  }
+  const index = Math.max(0, chain.length - 1 - trustProxyHops);
+  const candidate = chain[index];
+  return candidate && net.isIP(candidate) !== 0 ? candidate : remoteIp || "unknown";
+}
 
 export const DEFAULT_DEV_ALLOWED_ORIGINS = Object.freeze([
   "http://127.0.0.1:5173",
@@ -106,6 +164,23 @@ function parsePositiveLimit(value, fallback, name) {
   return value;
 }
 
+function parseNonNegativeInt(value, fallback, name) {
+  if (value === undefined) return fallback;
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0) {
+    throw new TypeError(`${name} must be a non-negative safe integer`);
+  }
+  return value;
+}
+
+function parseOptionalEnvNonNegativeInt(raw, name, max = Number.MAX_SAFE_INTEGER) {
+  if (raw === undefined || String(raw).trim() === "") return undefined;
+  const num = Number(raw);
+  if (!Number.isSafeInteger(num) || num < 0 || num > max) {
+    throw new Error(`Invalid integer for ${name}: "${raw}"`);
+  }
+  return num;
+}
+
 function parseOptionalEnvBoolean(raw, name) {
   if (raw === undefined || String(raw).trim() === "") return undefined;
   const cleaned = String(raw).trim().toLowerCase();
@@ -138,6 +213,30 @@ export function parseServerEnvConfig(env = process.env, { defaultDataDir } = {})
   }
 
   const storageDir = (env.SYNC_DATA_DIR && env.SYNC_DATA_DIR.trim()) || defaultDataDir;
+  const databaseUrl =
+    env.DATABASE_URL !== undefined && env.DATABASE_URL.trim() !== "" ? env.DATABASE_URL.trim() : undefined;
+
+  let storageType;
+  if (env.SYNC_STORAGE !== undefined && env.SYNC_STORAGE.trim() !== "") {
+    const cleanedStorage = env.SYNC_STORAGE.trim().toLowerCase();
+    if (cleanedStorage !== "file" && cleanedStorage !== "postgres" && cleanedStorage !== "memory") {
+      throw new Error(
+        `Invalid SYNC_STORAGE: "${String(env.SYNC_STORAGE)}" (expected "file", "postgres", or "memory")`
+      );
+    }
+    storageType = cleanedStorage;
+  } else if (databaseUrl) {
+    storageType = "postgres";
+  } else if (storageDir) {
+    storageType = "file";
+  } else {
+    storageType = "memory";
+  }
+
+  if (storageType === "postgres" && !databaseUrl) {
+    throw new Error("DATABASE_URL must be configured when SYNC_STORAGE=postgres");
+  }
+
   const isLoopbackHost = host === "127.0.0.1" || host === "localhost" || host === "::1";
   const isProduction = env.NODE_ENV === "production";
 
@@ -168,7 +267,9 @@ export function parseServerEnvConfig(env = process.env, { defaultDataDir } = {})
   return {
     host,
     port,
+    storageType,
     storageDir,
+    ...(databaseUrl !== undefined ? { databaseUrl } : {}),
     allowedOrigins,
     requireOriginAllowlist,
     ...(allowMissingOrigin !== undefined ? { allowMissingOrigin } : {}),
@@ -177,7 +278,16 @@ export function parseServerEnvConfig(env = process.env, { defaultDataDir } = {})
     maxClientsPerRoom: parseOptionalEnvInt(env.SYNC_MAX_CLIENTS_PER_ROOM, "SYNC_MAX_CLIENTS_PER_ROOM"),
     maxRoomNodes: parseOptionalEnvInt(env.SYNC_MAX_ROOM_NODES, "SYNC_MAX_ROOM_NODES"),
     rateLimitWindowMs: parseOptionalEnvInt(env.SYNC_RATE_LIMIT_WINDOW_MS, "SYNC_RATE_LIMIT_WINDOW_MS"),
-    rateLimitMaxMessages: parseOptionalEnvInt(env.SYNC_RATE_LIMIT_MAX, "SYNC_RATE_LIMIT_MAX")
+    rateLimitMaxMessages: parseOptionalEnvInt(env.SYNC_RATE_LIMIT_MAX, "SYNC_RATE_LIMIT_MAX"),
+    rateLimitStrikes: parseOptionalEnvInt(env.SYNC_RATE_LIMIT_STRIKES, "SYNC_RATE_LIMIT_STRIKES"),
+    maxConnectionsPerIp: parseOptionalEnvInt(env.SYNC_MAX_CONNECTIONS_PER_IP, "SYNC_MAX_CONNECTIONS_PER_IP"),
+    connectionRateWindowMs: parseOptionalEnvInt(env.SYNC_CONN_RATE_WINDOW_MS, "SYNC_CONN_RATE_WINDOW_MS"),
+    connectionRateMax: parseOptionalEnvInt(env.SYNC_CONN_RATE_MAX, "SYNC_CONN_RATE_MAX"),
+    trustProxyHops: parseOptionalEnvNonNegativeInt(env.SYNC_TRUST_PROXY_HOPS, "SYNC_TRUST_PROXY_HOPS", 10),
+    heartbeatIntervalMs: parseOptionalEnvInt(env.SYNC_HEARTBEAT_INTERVAL_MS, "SYNC_HEARTBEAT_INTERVAL_MS"),
+    healthCheckTimeoutMs: parseOptionalEnvInt(env.SYNC_HEALTH_TIMEOUT_MS, "SYNC_HEALTH_TIMEOUT_MS"),
+    maxPersistedRooms: parseOptionalEnvInt(env.SYNC_MAX_PERSISTED_ROOMS, "SYNC_MAX_PERSISTED_ROOMS"),
+    maxTotalPersistedBytes: parseOptionalEnvInt(env.SYNC_MAX_PERSISTED_BYTES, "SYNC_MAX_PERSISTED_BYTES")
   };
 }
 
@@ -529,34 +639,179 @@ export function createSyncWebSocketServer(options = {}) {
     DEFAULT_RATE_LIMIT_MAX_MESSAGES,
     "rateLimitMaxMessages"
   );
+  const rateLimitStrikes = parsePositiveLimit(
+    options.rateLimitStrikes,
+    DEFAULT_RATE_LIMIT_STRIKES,
+    "rateLimitStrikes"
+  );
+  const maxConnectionsPerIp = parsePositiveLimit(
+    options.maxConnectionsPerIp,
+    DEFAULT_MAX_CONNECTIONS_PER_IP,
+    "maxConnectionsPerIp"
+  );
+  const connectionRateWindowMs = parsePositiveLimit(
+    options.connectionRateWindowMs,
+    DEFAULT_CONN_RATE_WINDOW_MS,
+    "connectionRateWindowMs"
+  );
+  const connectionRateMax = parsePositiveLimit(
+    options.connectionRateMax,
+    DEFAULT_CONN_RATE_MAX,
+    "connectionRateMax"
+  );
+  const trustProxyHops = parseNonNegativeInt(options.trustProxyHops, 0, "trustProxyHops");
+  const heartbeatIntervalMs = parsePositiveLimit(
+    options.heartbeatIntervalMs,
+    DEFAULT_HEARTBEAT_INTERVAL_MS,
+    "heartbeatIntervalMs"
+  );
+  const healthCheckTimeoutMs = parsePositiveLimit(
+    options.healthCheckTimeoutMs,
+    DEFAULT_HEALTH_CHECK_TIMEOUT_MS,
+    "healthCheckTimeoutMs"
+  );
+  const maxPersistedRooms =
+    options.maxPersistedRooms === null
+      ? null
+      : parsePositiveLimit(
+          options.maxPersistedRooms,
+          DEFAULT_PG_MAX_PERSISTED_ROOMS,
+          "maxPersistedRooms"
+        );
+  const maxTotalPersistedBytes =
+    options.maxTotalPersistedBytes === null
+      ? null
+      : options.maxTotalPersistedBytes !== undefined
+        ? parsePositiveLimit(options.maxTotalPersistedBytes, 0, "maxTotalPersistedBytes")
+        : maxPersistedRooms !== null
+          ? maxPersistedRooms * maxSnapshotBytes
+          : null;
 
-  const roomStore =
-    options.roomStore !== undefined
-      ? options.roomStore
-      : typeof options.storageDir === "string" && options.storageDir.trim().length > 0
-        ? createFileRoomStore({ dir: options.storageDir })
-        : null;
+  let roomStore = null;
+  let resolvedStorageType = "memory";
+  if (options.roomStore !== undefined) {
+    roomStore = options.roomStore;
+    resolvedStorageType = roomStore ? "custom" : "memory";
+  } else {
+    const requestedStorageType =
+      typeof options.storageType === "string" ? options.storageType.trim().toLowerCase() : undefined;
+    if (requestedStorageType === "postgres") {
+      if (typeof options.databaseUrl !== "string" || options.databaseUrl.trim().length === 0) {
+        throw new TypeError("databaseUrl (DATABASE_URL) is required when storageType is \"postgres\"");
+      }
+      roomStore = createPostgresRoomStore({
+        connectionString: options.databaseUrl.trim(),
+        maxPersistedRooms,
+        maxTotalPersistedBytes,
+        healthCheckTimeoutMillis: healthCheckTimeoutMs
+      });
+      resolvedStorageType = "postgres";
+    } else if (requestedStorageType === "file") {
+      if (typeof options.storageDir !== "string" || options.storageDir.trim().length === 0) {
+        throw new TypeError("storageDir is required when storageType is \"file\"");
+      }
+      roomStore = createFileRoomStore({ dir: options.storageDir });
+      resolvedStorageType = "file";
+    } else if (requestedStorageType === "memory") {
+      roomStore = null;
+      resolvedStorageType = "memory";
+    } else if (requestedStorageType !== undefined && requestedStorageType !== "") {
+      throw new TypeError(`Invalid storageType: "${String(options.storageType)}"`);
+    } else if (typeof options.databaseUrl === "string" && options.databaseUrl.trim().length > 0) {
+      roomStore = createPostgresRoomStore({
+        connectionString: options.databaseUrl.trim(),
+        maxPersistedRooms,
+        maxTotalPersistedBytes,
+        healthCheckTimeoutMillis: healthCheckTimeoutMs
+      });
+      resolvedStorageType = "postgres";
+    } else if (typeof options.storageDir === "string" && options.storageDir.trim().length > 0) {
+      roomStore = createFileRoomStore({ dir: options.storageDir });
+      resolvedStorageType = "file";
+    }
+  }
 
   /** @type {Map<string, Map<string, WebSocket>>} roomId -> (siteId -> WebSocket) */
   const rooms = new Map();
-  /** @type {Map<WebSocket, { roomId: string, siteId: string, syncCapable: boolean, synchronized: boolean }>} */
+  /** @type {Map<WebSocket, { roomId: string, siteId: string, syncCapable: boolean, synchronized: boolean, roomEpoch: number }>} */
   const connections = new Map();
   /** @type {Map<string, { syncId: string, roomId: string, requesterSiteId: string, requesterWs: WebSocket, providerSiteId: string, providerWs: WebSocket | null }>} */
   const pendingSyncs = new Map();
-  /** @type {Map<string, { persistedExists: boolean, snapshot: any, acceptedOpIdentities: Map<string, string> }>} */
+  /** @type {Map<string, { persistedExists: boolean, revision?: string | null, snapshot: any, acceptedOpIdentities: Map<string, string> }>} */
   const roomStates = new Map();
   /** @type {Map<string, { persistedExists: boolean, snapshot: any, acceptedOpIdentities: Map<string, string> }>} */
   const inMemoryRoomBatches = new Map();
   /** @type {Map<string, Promise<any>>} */
   const roomQueues = new Map();
+  /** @type {Map<string, number>} */
+  const roomEpochs = new Map();
   /** @type {Set<WebSocket>} */
   const joiningSockets = new Set();
   /** @type {WeakMap<WebSocket, { windowStart: number, count: number }>} */
   const rateStates = new WeakMap();
+  /** @type {WeakMap<WebSocket, number>} */
+  const rateStrikes = new WeakMap();
+  /** @type {WeakMap<WebSocket, boolean>} */
+  const aliveClients = new WeakMap();
+  /** @type {Map<string, number>} */
+  const connectionsByIp = new Map();
+  /** @type {WeakMap<WebSocket, string>} */
+  const socketIps = new WeakMap();
+  /** @type {Map<string, { windowStart: number, count: number }>} */
+  const connRateBuckets = new Map();
 
+  let httpServer = null;
   let wss = null;
+  let heartbeatTimer = null;
   let nextSyncSeq = 1;
   let isShuttingDown = false;
+
+  function getRoomEpoch(roomId) {
+    return roomEpochs.get(roomId) ?? 0;
+  }
+
+  function bumpRoomEpoch(roomId) {
+    const next = getRoomEpoch(roomId) + 1;
+    roomEpochs.set(roomId, next);
+    return next;
+  }
+
+  function trackIpConnect(ws, ip) {
+    if (!ip) return;
+    socketIps.set(ws, ip);
+    connectionsByIp.set(ip, (connectionsByIp.get(ip) ?? 0) + 1);
+  }
+
+  function releaseIpConnect(ws) {
+    const ip = socketIps.get(ws);
+    if (!ip) return;
+    socketIps.delete(ws);
+    const prev = connectionsByIp.get(ip) ?? 0;
+    if (prev <= 1) {
+      connectionsByIp.delete(ip);
+    } else {
+      connectionsByIp.set(ip, prev - 1);
+    }
+  }
+
+  function checkAndRecordConnAttempt(ip) {
+    const nowMs = Date.now();
+    if (connRateBuckets.size > 4096) {
+      for (const [k, b] of connRateBuckets.entries()) {
+        if (nowMs - b.windowStart >= connectionRateWindowMs) {
+          connRateBuckets.delete(k);
+        }
+      }
+    }
+    let bucket = connRateBuckets.get(ip);
+    if (!bucket || nowMs - bucket.windowStart >= connectionRateWindowMs) {
+      bucket = { windowStart: nowMs, count: 1 };
+      connRateBuckets.set(ip, bucket);
+      return true;
+    }
+    bucket.count += 1;
+    return bucket.count <= connectionRateMax;
+  }
 
   function enqueueRoomTask(roomId, taskFn) {
     const prev = roomQueues.get(roomId) ?? Promise.resolve();
@@ -586,6 +841,7 @@ export function createSyncWebSocketServer(options = {}) {
 
   function removeConnection(ws) {
     joiningSockets.delete(ws);
+    releaseIpConnect(ws);
     const state = connections.get(ws);
     if (!state) return;
     connections.delete(ws);
@@ -635,6 +891,35 @@ export function createSyncWebSocketServer(options = {}) {
     }
   }
 
+  function invalidateRoomSession(roomId, reason = "Room state invalidated; reconnect to resync") {
+    bumpRoomEpoch(roomId);
+    roomStates.delete(roomId);
+
+    const room = rooms.get(roomId);
+    if (!room) {
+      return;
+    }
+
+    const members = Array.from(room.values());
+    for (const memberWs of members) {
+      removeConnection(memberWs);
+      if (
+        memberWs.readyState === WebSocket.OPEN ||
+        memberWs.readyState === WebSocket.CONNECTING
+      ) {
+        try {
+          memberWs.close(1011, reason.slice(0, 120));
+        } catch {
+          try {
+            memberWs.terminate();
+          } catch {
+            // ignore terminate failure
+          }
+        }
+      }
+    }
+  }
+
   async function ensureRoomStateLoaded(roomId) {
     if (!roomStore) {
       let memState = inMemoryRoomBatches.get(roomId);
@@ -653,11 +938,45 @@ export function createSyncWebSocketServer(options = {}) {
       return existing;
     }
     const loaded = await roomStore.loadRoom(roomId);
+    const isRevisionTracked = resolvedStorageType === "postgres" || typeof roomStore.ownsPool === "boolean";
     const entry = loaded
-      ? { persistedExists: true, snapshot: loaded.snapshot, acceptedOpIdentities: new Map() }
-      : { persistedExists: false, snapshot: createEmptySnapshot(), acceptedOpIdentities: new Map() };
+      ? {
+          persistedExists: true,
+          revision: loaded.revision ?? null,
+          snapshot: loaded.snapshot,
+          acceptedOpIdentities: new Map()
+        }
+      : {
+          persistedExists: false,
+          revision: isRevisionTracked ? "0" : null,
+          snapshot: createEmptySnapshot(),
+          acceptedOpIdentities: new Map()
+        };
     roomStates.set(roomId, entry);
     return entry;
+  }
+
+  async function persistRoomSnapshot(roomId, roomState, nextSnapshot) {
+    const hasRevision = roomState.revision !== undefined && roomState.revision !== null;
+    try {
+      const saved = hasRevision
+        ? await roomStore.saveRoom(roomId, nextSnapshot, { expectedRevision: roomState.revision })
+        : await roomStore.saveRoom(roomId, nextSnapshot);
+      roomState.persistedExists = true;
+      if (saved && saved.revision !== undefined && saved.revision !== null) {
+        roomState.revision = saved.revision;
+      }
+      return saved;
+    } catch (saveErr) {
+      if (
+        saveErr &&
+        (saveErr.code === "STORAGE_CONFLICT" || (hasRevision && saveErr.code === "STORAGE_ERROR"))
+      ) {
+        saveErr._requiresRoomReset = true;
+        roomStates.delete(roomId);
+      }
+      throw saveErr;
+    }
   }
 
   function handleJoin(ws, msg) {
@@ -769,12 +1088,14 @@ export function createSyncWebSocketServer(options = {}) {
           isSnapshotNonEmpty(roomState.snapshot);
         const needsSync = Boolean(peerProvider) || Boolean(serverHasSnapshot);
 
+        const roomEpoch = getRoomEpoch(msg.roomId);
         room.set(msg.siteId, ws);
         connections.set(ws, {
           roomId: msg.roomId,
           siteId: msg.siteId,
           syncCapable,
-          synchronized: !needsSync
+          synchronized: !needsSync,
+          roomEpoch
         });
 
         const joinedPayload = {
@@ -876,11 +1197,19 @@ export function createSyncWebSocketServer(options = {}) {
     }
 
     const targetRoomId = state.roomId;
+    const expectedEpoch = state.roomEpoch;
     const envelopeCopy = structuredClone(msg.envelope);
     const identityRecord = createOperationIdentityRecord(envelopeCopy);
 
     void enqueueRoomTask(targetRoomId, async () => {
-      if (isShuttingDown) {
+      const activeConn = connections.get(ws);
+      if (
+        isShuttingDown ||
+        !activeConn ||
+        activeConn.roomId !== targetRoomId ||
+        activeConn.roomEpoch !== expectedEpoch ||
+        getRoomEpoch(targetRoomId) !== expectedEpoch
+      ) {
         return;
       }
 
@@ -980,17 +1309,23 @@ export function createSyncWebSocketServer(options = {}) {
         }
         if (roomStore) {
           try {
-            await roomStore.saveRoom(targetRoomId, nextSnapshot);
+            await persistRoomSnapshot(targetRoomId, roomState, nextSnapshot);
           } catch (saveErr) {
-            sendError(
-              ws,
-              "PERSISTENCE_FAILED",
-              `Failed to persist room operation: ${saveErr.message}`,
-              { opId: envelopeCopy.opId, opIds: [envelopeCopy.opId], durable: false }
-            );
+            const errorCode = saveErr?.code === "ROOM_QUOTA_EXCEEDED" ? "ROOM_CAPACITY_EXCEEDED" : "PERSISTENCE_FAILED";
+            const errorMsg =
+              saveErr?.code === "ROOM_QUOTA_EXCEEDED"
+                ? saveErr.message
+                : `Failed to persist room operation: ${saveErr.message}`;
+            sendError(ws, errorCode, errorMsg, {
+              opId: envelopeCopy.opId,
+              opIds: [envelopeCopy.opId],
+              durable: false
+            });
+            if (saveErr?._requiresRoomReset) {
+              invalidateRoomSession(targetRoomId, "Storage conflict invalidated room state; reconnect to resync");
+            }
             return;
           }
-          roomState.persistedExists = true;
         }
         roomState.snapshot = nextSnapshot;
       }
@@ -1078,10 +1413,18 @@ export function createSyncWebSocketServer(options = {}) {
     }
 
     const targetRoomId = state.roomId;
+    const expectedEpoch = state.roomEpoch;
     const batchOpIds = envelopesCopy.map((env) => env.opId);
 
     void enqueueRoomTask(targetRoomId, async () => {
-      if (isShuttingDown) {
+      const activeConn = connections.get(ws);
+      if (
+        isShuttingDown ||
+        !activeConn ||
+        activeConn.roomId !== targetRoomId ||
+        activeConn.roomEpoch !== expectedEpoch ||
+        getRoomEpoch(targetRoomId) !== expectedEpoch
+      ) {
         return;
       }
 
@@ -1188,17 +1531,19 @@ export function createSyncWebSocketServer(options = {}) {
         }
         if (roomStore) {
           try {
-            await roomStore.saveRoom(targetRoomId, nextSnapshot);
+            await persistRoomSnapshot(targetRoomId, roomState, nextSnapshot);
           } catch (saveErr) {
-            sendError(
-              ws,
-              "PERSISTENCE_FAILED",
-              `Failed to persist room operation batch: ${saveErr.message}`,
-              { opIds: batchOpIds, durable: false }
-            );
+            const errorCode = saveErr?.code === "ROOM_QUOTA_EXCEEDED" ? "ROOM_CAPACITY_EXCEEDED" : "PERSISTENCE_FAILED";
+            const errorMsg =
+              saveErr?.code === "ROOM_QUOTA_EXCEEDED"
+                ? saveErr.message
+                : `Failed to persist room operation batch: ${saveErr.message}`;
+            sendError(ws, errorCode, errorMsg, { opIds: batchOpIds, durable: false });
+            if (saveErr?._requiresRoomReset) {
+              invalidateRoomSession(targetRoomId, "Storage conflict invalidated room state; reconnect to resync");
+            }
             return;
           }
-          roomState.persistedExists = true;
         }
         roomState.snapshot = nextSnapshot;
       }
@@ -1256,11 +1601,19 @@ export function createSyncWebSocketServer(options = {}) {
     }
 
     const targetRoomId = state.roomId;
+    const expectedEpoch = state.roomEpoch;
     const rawSnapshot = structuredClone(msg.snapshot);
 
     void enqueueRoomTask(targetRoomId, async () => {
       const currentState = connections.get(ws);
-      if (!currentState || !currentState.synchronized || currentState.roomId !== targetRoomId) {
+      if (
+        isShuttingDown ||
+        !currentState ||
+        !currentState.synchronized ||
+        currentState.roomId !== targetRoomId ||
+        currentState.roomEpoch !== expectedEpoch ||
+        getRoomEpoch(targetRoomId) !== expectedEpoch
+      ) {
         return;
       }
 
@@ -1316,19 +1669,21 @@ export function createSyncWebSocketServer(options = {}) {
       }
 
       try {
-        await roomStore.saveRoom(targetRoomId, cleanSnapshot);
+        await persistRoomSnapshot(targetRoomId, roomState, cleanSnapshot);
       } catch (saveErr) {
-        sendError(
-          ws,
-          "PERSISTENCE_FAILED",
-          `Failed to persist initial room state: ${saveErr.message}`,
-          { durable: false }
-        );
+        const errorCode = saveErr?.code === "ROOM_QUOTA_EXCEEDED" ? "ROOM_CAPACITY_EXCEEDED" : "PERSISTENCE_FAILED";
+        const errorMsg =
+          saveErr?.code === "ROOM_QUOTA_EXCEEDED"
+            ? saveErr.message
+            : `Failed to persist initial room state: ${saveErr.message}`;
+        sendError(ws, errorCode, errorMsg, { durable: false });
+        if (saveErr?._requiresRoomReset) {
+          invalidateRoomSession(targetRoomId, "Storage conflict invalidated room state; reconnect to resync");
+        }
         return;
       }
 
       roomState.snapshot = cleanSnapshot;
-      roomState.persistedExists = true;
       sendJson(ws, { type: "room_seeded", roomId: targetRoomId, durable: true });
     });
   }
@@ -1468,6 +1823,9 @@ export function createSyncWebSocketServer(options = {}) {
     const nowMs = Date.now();
     let bucket = rateStates.get(ws);
     if (!bucket || nowMs - bucket.windowStart >= rateLimitWindowMs) {
+      if (bucket && nowMs - bucket.windowStart >= rateLimitWindowMs * 5) {
+        rateStrikes.set(ws, 0);
+      }
       bucket = { windowStart: nowMs, count: 1 };
       rateStates.set(ws, bucket);
       return true;
@@ -1477,12 +1835,28 @@ export function createSyncWebSocketServer(options = {}) {
   }
 
   function handleMessage(ws, rawData, isBinary) {
+    aliveClients.set(ws, true);
+
     if (!checkRateLimit(ws)) {
+      const strikes = (rateStrikes.get(ws) ?? 0) + 1;
+      rateStrikes.set(ws, strikes);
       sendError(
         ws,
         "RATE_LIMIT_EXCEEDED",
         `Rate limit exceeded: max ${rateLimitMaxMessages} messages per ${rateLimitWindowMs}ms`
       );
+      if (strikes >= rateLimitStrikes) {
+        removeConnection(ws);
+        try {
+          ws.close(1008, "Repeated rate-limit violations");
+        } catch {
+          try {
+            ws.terminate();
+          } catch {
+            // ignore
+          }
+        }
+      }
       return;
     }
 
@@ -1545,22 +1919,114 @@ export function createSyncWebSocketServer(options = {}) {
     }
   }
 
+  async function runBoundedStorageHealthCheck() {
+    if (!roomStore || typeof roomStore.checkHealth !== "function") {
+      return { ok: true };
+    }
+    let timer = null;
+    try {
+      await Promise.race([
+        roomStore.checkHealth({ timeoutMs: healthCheckTimeoutMs }),
+        new Promise((_, reject) => {
+          timer = setTimeout(() => {
+            reject(new Error(`Health check timed out after ${healthCheckTimeoutMs}ms`));
+          }, healthCheckTimeoutMs);
+          if (typeof timer.unref === "function") timer.unref();
+        })
+      ]);
+      return { ok: true };
+    } finally {
+      if (timer !== null) {
+        clearTimeout(timer);
+      }
+    }
+  }
+
+  function writeJsonHttpResponse(res, statusCode, payload, method = "GET") {
+    const body = JSON.stringify(payload);
+    res.writeHead(statusCode, {
+      "Content-Type": "application/json; charset=utf-8",
+      "Cache-Control": "no-store",
+      "Content-Length": Buffer.byteLength(body, "utf8")
+    });
+    if (method === "HEAD") {
+      res.end();
+    } else {
+      res.end(body);
+    }
+  }
+
+  async function handleHttpRequest(req, res) {
+    const method = (req.method || "GET").toUpperCase();
+    if (method !== "GET" && method !== "HEAD") {
+      writeJsonHttpResponse(res, 405, { ok: false, error: "Method not allowed" }, method);
+      return;
+    }
+
+    let pathname = "/";
+    try {
+      pathname = new URL(req.url || "/", "http://localhost").pathname;
+    } catch {
+      writeJsonHttpResponse(res, 400, { ok: false, error: "Malformed URL" }, method);
+      return;
+    }
+
+    if (pathname === "/healthz") {
+      if (isShuttingDown) {
+        writeJsonHttpResponse(res, 503, { ok: false, status: "shutting_down" }, method);
+        return;
+      }
+      writeJsonHttpResponse(res, 200, { ok: true, status: "alive" }, method);
+      return;
+    }
+
+    if (pathname === "/readyz") {
+      if (isShuttingDown) {
+        writeJsonHttpResponse(res, 503, { ok: false, status: "shutting_down" }, method);
+        return;
+      }
+      try {
+        await runBoundedStorageHealthCheck();
+        writeJsonHttpResponse(
+          res,
+          200,
+          { ok: true, status: "ready", storage: resolvedStorageType },
+          method
+        );
+      } catch {
+        writeJsonHttpResponse(
+          res,
+          503,
+          { ok: false, status: "not_ready", storage: resolvedStorageType },
+          method
+        );
+      }
+      return;
+    }
+
+    writeJsonHttpResponse(res, 404, { ok: false, error: "Not found" }, method);
+  }
+
   return {
     /**
-     * Starts listening for WebSocket connections.
+     * Starts listening for HTTP health probes and WebSocket connections.
      * @returns {Promise<{ host: string, port: number, url: string }>}
      */
     start() {
-      if (wss) {
+      if (wss || httpServer) {
         throw new Error("WebSocket server is already started");
       }
 
       isShuttingDown = false;
       return new Promise((resolve, reject) => {
         const frameLimit = Math.max(maxSnapshotBytes * 2, maxMessageBytes * 4, 131072);
-        wss = new WebSocketServer({
-          host,
-          port,
+        const createdHttpServer = http.createServer((req, res) => {
+          void handleHttpRequest(req, res);
+        });
+        httpServer = createdHttpServer;
+
+        const createdWss = new WebSocketServer({
+          server: createdHttpServer,
           maxPayload: frameLimit,
           verifyClient: (info, done) => {
             if (isShuttingDown) {
@@ -1584,19 +2050,62 @@ export function createSyncWebSocketServer(options = {}) {
               done(false, 503, "Server connection limit reached");
               return;
             }
+            const clientIp = resolveClientIp(info.req, { trustProxyHops });
+            if (!checkAndRecordConnAttempt(clientIp)) {
+              done(false, 429, "Too many connection attempts");
+              return;
+            }
+            if ((connectionsByIp.get(clientIp) ?? 0) >= maxConnectionsPerIp) {
+              done(false, 429, "Per-IP active connection limit reached");
+              return;
+            }
             done(true);
           }
         });
+        wss = createdWss;
 
         const onStartupError = (err) => {
+          wss = null;
+          httpServer = null;
+          try {
+            createdWss.close();
+          } catch {
+            // ignore
+          }
           reject(err);
         };
 
-        wss.once("error", onStartupError);
-        wss.once("listening", () => {
-          wss.off("error", onStartupError);
-          const addr = wss.address();
+        createdHttpServer.once("error", onStartupError);
+        createdHttpServer.listen(port, host, () => {
+          createdHttpServer.off("error", onStartupError);
+          const addr = createdHttpServer.address();
           const boundPort = typeof addr === "object" && addr ? addr.port : port;
+
+          heartbeatTimer = setInterval(() => {
+            if (!wss || isShuttingDown) return;
+            for (const client of wss.clients) {
+              if (client.readyState !== WebSocket.OPEN) continue;
+              if (aliveClients.get(client) === false) {
+                removeConnection(client);
+                try {
+                  client.terminate();
+                } catch {
+                  // ignore
+                }
+                continue;
+              }
+              aliveClients.set(client, false);
+              try {
+                client.ping();
+              } catch {
+                // ignore
+              }
+            }
+          }, heartbeatIntervalMs);
+          if (typeof heartbeatTimer.unref === "function") {
+            heartbeatTimer.unref();
+          }
+
           resolve({
             host,
             port: boundPort,
@@ -1604,7 +2113,14 @@ export function createSyncWebSocketServer(options = {}) {
           });
         });
 
-        wss.on("connection", (ws) => {
+        createdWss.on("connection", (ws, req) => {
+          const clientIp = resolveClientIp(req, { trustProxyHops });
+          trackIpConnect(ws, clientIp);
+          aliveClients.set(ws, true);
+
+          ws.on("pong", () => {
+            aliveClients.set(ws, true);
+          });
           ws.on("message", (data, isBinary) => {
             handleMessage(ws, data, isBinary);
           });
@@ -1619,20 +2135,34 @@ export function createSyncWebSocketServer(options = {}) {
     },
 
     /**
-     * Drains in-flight room persistence tasks, closes active client connections,
-     * and shuts down the WebSocket server cleanly.
+     * Stops heartbeat, drains in-flight room persistence tasks, closes active client
+     * connections, closes HTTP/WebSocket listeners, and shuts down room storage cleanly.
      * @returns {Promise<void>}
      */
     async close() {
-      if (!wss) {
+      if (!wss && !httpServer) {
         return;
       }
       isShuttingDown = true;
-      const server = wss;
-      wss = null;
+      if (heartbeatTimer !== null) {
+        clearInterval(heartbeatTimer);
+        heartbeatTimer = null;
+      }
 
-      for (const client of server.clients) {
-        client.terminate();
+      const server = wss;
+      const activeHttpServer = httpServer;
+      wss = null;
+      httpServer = null;
+
+      if (server) {
+        for (const client of server.clients) {
+          releaseIpConnect(client);
+          try {
+            client.terminate();
+          } catch {
+            // ignore
+          }
+        }
       }
 
       if (roomQueues.size > 0) {
@@ -1645,13 +2175,39 @@ export function createSyncWebSocketServer(options = {}) {
       roomStates.clear();
       inMemoryRoomBatches.clear();
       joiningSockets.clear();
+      connectionsByIp.clear();
+      connRateBuckets.clear();
 
-      await new Promise((resolve, reject) => {
-        server.close((err) => {
-          if (err) reject(err);
-          else resolve();
+      if (server) {
+        await new Promise((resolve, reject) => {
+          server.close((err) => {
+            if (err) reject(err);
+            else resolve();
+          });
         });
-      });
+      }
+
+      if (activeHttpServer && activeHttpServer.listening) {
+        activeHttpServer.closeAllConnections?.();
+        await new Promise((resolve, reject) => {
+          activeHttpServer.close((err) => {
+            if (err) reject(err);
+            else resolve();
+          });
+        });
+      }
+
+      if (roomStore && typeof roomStore.close === "function") {
+        await roomStore.close();
+      }
+    },
+
+    getStorageType() {
+      return resolvedStorageType;
+    },
+
+    checkStorageHealth() {
+      return runBoundedStorageHealthCheck();
     },
 
     /**
